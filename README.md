@@ -1,1 +1,116 @@
+<div align="center">
 
+# SC411-MQTT-SDK
+
+**Independent C++17 and Python SDKs for SC411 native MQTT wake, status, alarm ingestion, and local media assembly.**
+
+[![SDK Version](https://img.shields.io/badge/SDK-v0.2.0-blue.svg)](CHANGELOG.md)
+[![OpenAPI](https://img.shields.io/badge/OpenAPI-v1.3.0-teal.svg)](examples/openapi.json)
+[![Rated Throughput](https://img.shields.io/badge/Rated-64ch%20%C2%B7%20300%20msg%2Fs-brightgreen.svg)](docs/Specification.md)
+[![C++17](https://img.shields.io/badge/C%2B%2B-17-00599C.svg)](include/sc411_mqtt_sdk/client.h)
+[![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](pyproject.toml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
+[Core Features](#core-features) · [Architecture](#architecture) · [Quick Start](#quick-start) · [Specifications](#specifications-at-a-glance) · [Documentation](#documentation)
+
+</div>
+
+---
+
+`SC411-MQTT-SDK` provides matching C++17 and pure-Python implementations of the SC411 native MQTT protocol over an external MQTT broker. It handles QoS 1 wake commands, device status tracking, real-time alarm ingestion, and MD5-verified chunked media storage with per-root SQLite indexing and retention quotas.
+
+## Core Features
+
+| Area | Capability |
+| --- | --- |
+| **Dual Native SDKs** | Independent C++17 (`libmosquitto`, SQLite, OpenSSL) and Python 3.10+ (`paho-mqtt`, stdlib `sqlite3`) implementations sharing identical protocol and storage semantics. |
+| **Wake, Status & Alarms** | QoS 1 wake publishing with broker `PUBACK` tracking, live device online/status state, and incremental or long-polling alarm consumption. |
+| **Chunked Media Assembly** | Reassembles multi-part snapshots and video clips with MD5 verification into `<root>/<SN-or-MAC>/<YYYY>/<MM>/<DD>/<HH>/<kind>/<id>.<ext>` (UTC), backed by per-root SQLite indexing and independent snapshot/record quotas. |
+| **Security & Topic Governance** | TLS CA and hostname verification, strict storage path/extension containment, bounded in-memory queues, and documented broker ACL & SDK topic allowlists. |
+| **Reference Demos & REST API** | Ready-to-run Windows x64 C++ (desktop GUI + headless) and Python services exposing the same local REST API (`OpenAPI 1.3.0`) and application MQTT bridge. |
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Cam["SC411 Cameras (Up to 64ch)"] -->|"Native MQTT (TLS / QoS 1)"| Broker["External MQTT Broker (ACL Allowlist)"]
+    Broker <-->|"Wake / Status / Alarms / Media Chunks"| SDK["SC411-MQTT-SDK (C++17 or Python)"]
+    SDK --> Store["Local Media Store & SQLite Index"]
+    SDK --> App["Your Application / Demo REST API (OpenAPI 1.3.0)"]
+```
+
+## Quick Start
+
+### Python SDK (`0.2.0`)
+
+Requires Python 3.10+:
+
+```bash
+python -m pip install .
+```
+
+```python
+from sc411_mqtt_sdk import Client, Config, DeviceConfig
+
+config = Config()
+config.broker.host = "127.0.0.1"
+config.broker.client_id = "sc411-python-example"
+
+device = DeviceConfig()
+device.mac = "00:11:22:AA:BB:CC"
+device.alarm_prefix = "tested-alarm-prefix"
+device.wake_prefix = "tested-wake-prefix"
+config.devices = [device]
+
+config.storage.root_dir = r"D:\SC411-Media"
+config.storage.snapshot.retention_days = 7
+config.storage.snapshot.max_bytes = 1 << 30
+config.storage.record.retention_days = 7
+config.storage.record.max_bytes = 8 << 30
+config.storage.max_media_bytes = 128 << 20
+config.storage.assembly_timeout_ms = 30_000
+
+with Client(config) as client:
+    while not client.connected():
+        for event in client.poll_events(timeout_ms=1000):
+            if event.kind.name in {"error", "disconnected"}:
+                raise RuntimeError(event.detail)
+    print(client.wake(client.list_devices()[0].id, "example-1").state)
+```
+
+### C++17 SDK (`0.2.0`) & Demos (Windows x64)
+
+From an MSVC x64 developer shell with CMake, Ninja, and Strawberry Perl:
+
+```powershell
+pwsh -File cmake/build_openssl.ps1
+pwsh -File cmake/build_mqtt_dependencies.ps1
+pwsh -File cmake/build_independent_sdk.ps1   # Builds C++ SDK, Python wheel, and runs test suites
+pwsh -File cmake/build_demos.ps1             # Packages C++ & Python demos and runs smoke tests
+```
+
+For custom local CMake dependencies, TLS setup, reconnect handling, and demo usage, see the [User Manual](docs/User-Manual.md) and [Demo Guide](examples/DEMO.md).
+
+## Specifications at a Glance
+
+| Item | Value |
+| --- | --- |
+| **Rated Capacity** | 64ch cameras · 300 msg/s sustained native MQTT throughput ([Specification](docs/Specification.md)) |
+| **SDK Versions** | C++ `0.2.0` (`SC411MQTTSDK::sc411_mqtt_sdk`) · Python `0.2.0` (`sc411-mqtt-sdk`, `py3-none-any`) |
+| **Demo REST Interface** | OpenAPI `1.3.0` ([`examples/openapi.json`](examples/openapi.json)) |
+| **Reconnect Policy** | Explicit application-driven reconnect on `disconnected` event or `/healthz` (`connected: false`) |
+
+## Documentation
+
+| Document | Description |
+| --- | --- |
+| [Technical Specification](docs/Specification.md) | Rated 64ch / 300 msg/s performance envelope, limits, storage & security requirements |
+| [User Manual](docs/User-Manual.md) | Installation, configuration, HTTP API, 64-camera deployment, and troubleshooting |
+| [Broker ACL & Topic Allowlists](docs/User-Manual.md#broker-acl-and-sdk-topic-allowlists) | Least-privilege MQTT broker ACLs for SC411 devices and SDK/demo clients |
+| [Detailed Design](docs/Detailed-Design.md) | Native protocol mapping, threading/concurrency model, and SQLite media assembly |
+| [Demo Guide](examples/DEMO.md) · [Python Usage](examples/python/README.md) | Running the Windows x64 C++ GUI/headless demo and Python demo service |
+| [Changelog](CHANGELOG.md) | Release history and version upgrades |
+
+## License
+
+Released under the [MIT License](LICENSE).

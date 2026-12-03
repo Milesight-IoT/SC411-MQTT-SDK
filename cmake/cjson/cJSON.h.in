@@ -1,0 +1,2 @@
+#pragma once
+#include "@SC411_MQTT_SDK_CJSON_HEADER@"

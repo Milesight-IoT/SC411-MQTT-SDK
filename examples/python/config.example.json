@@ -1,0 +1,31 @@
+{
+  "broker": {
+    "host": "127.0.0.1",
+    "port": 1883,
+    "client_id": "sc411-python-demo",
+    "username": "",
+    "password": "",
+    "ca_file": ""
+  },
+  "discovery_topic": "SC411SensingCamXXX/#",
+  "wake_prefix": "SC411SensingCam",
+  "app_topic": "sc411-mqtt-demo",
+  "storage": {
+    "root_dir": "D:\\SC411-Media",
+    "snapshot": {
+      "retention_days": 7,
+      "max_bytes": 1073741824
+    },
+    "record": {
+      "retention_days": 7,
+      "max_bytes": 8589934592
+    },
+    "max_media_bytes": 134217728,
+    "assembly_timeout_ms": 30000,
+    "min_free_bytes": 1073741824
+  },
+  "http": {
+    "port": 8090,
+    "token": "replace-this-with-a-random-token"
+  }
+}

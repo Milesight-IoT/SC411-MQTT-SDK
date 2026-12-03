@@ -1,0 +1,37 @@
+# CMake/MSVC build products
+/build/
+/out/
+/.vs/
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+install_manifest.txt
+*.sln
+*.vcxproj*
+*.ninja
+
+# Local dependency staging and runtime media
+/third_party/
+/deps/
+/media/
+*.db
+*.sqlite*
+
+# Python tooling added by the later SDK phase
+/.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Local runtime configs (may contain broker credentials and HTTP tokens)
+config.json
+**/config.json
+
+# Local agent/tool state and Python packaging outputs
+/.omx/
+/dist/
+.pytest_cache/
+*.tmp
+
+# Local Chinese documentation archive
+/docs-zh/
