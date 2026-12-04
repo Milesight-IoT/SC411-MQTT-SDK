@@ -2,28 +2,49 @@
 
 # SC411-MQTT-SDK
 
-**Independent C++17 and Python SDKs for SC411 native MQTT wake, status, alarm ingestion, and local media assembly.**
+**Independent C++20 and Python SDKs for the [Milesight SC411](https://www.milesight.com/security/product/ai-pid) 4G Solar-powered Perimeter Sensing Camera.**
+
+<p align="center">
+  <a href="https://www.milesight.com/security/product/ai-pid">
+    <img src="docs/assets/sc411-hero.png" alt="Milesight SC411 4G Solar-powered Perimeter Sensing Camera" width="260" />
+  </a>
+</p>
 
 [![SDK Version](https://img.shields.io/badge/SDK-v0.2.0-blue.svg)](CHANGELOG.md)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-v1.3.0-teal.svg)](examples/openapi.json)
 [![Rated Throughput](https://img.shields.io/badge/Rated-64ch%20%C2%B7%20300%20msg%2Fs-brightgreen.svg)](docs/Specification.md)
-[![C++17](https://img.shields.io/badge/C%2B%2B-17-00599C.svg)](include/sc411_mqtt_sdk/client.h)
+[![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C.svg)](include/sc411_mqtt_sdk/client.h)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-[Core Features](#core-features) · [Architecture](#architecture) · [Quick Start](#quick-start) · [Specifications](#specifications-at-a-glance) · [Documentation](#documentation)
+[About SC411](#about-milesight-sc411) · [Core Features](#core-features) · [Architecture](#architecture) · [Quick Start](#quick-start) · [Specifications](#specifications-at-a-glance) · [Documentation](#documentation)
 
 </div>
 
 ---
 
-`SC411-MQTT-SDK` provides matching C++17 and pure-Python implementations of the SC411 native MQTT protocol over an external MQTT broker. It handles QoS 1 wake commands, device status tracking, real-time alarm ingestion, and MD5-verified chunked media storage with per-root SQLite indexing and retention quotas.
+`SC411-MQTT-SDK` provides matching C++20 and pure-Python implementations of the SC411 native MQTT protocol over an external MQTT broker. It handles QoS 1 remote wake commands, device status tracking, real-time alarm ingestion, and MD5-verified chunked media storage with per-root SQLite indexing and retention quotas.
+
+## About Milesight SC411
+
+The [**Milesight SC411**](https://www.milesight.com/security/product/ai-pid) is a wireless **4G Solar-powered Perimeter Sensing (AI PID) Camera** built for off-grid outdoor perimeters—such as construction sites, railways, airports, farms, and remote infrastructure—without fixed power or wired networks. It pairs **PIR + AOV + on-edge AI** tri-sensing intrusion verification with low-power 4G LTE operation and delivers alarms, 4MP snapshots, and event clips directly over **MQTT(S)**.
+
+| Dimension | Highlights |
+| --- | --- |
+| **Tri-Sensing & Optics** | PIR + AOV + on-edge AI human filtering (up to 30 m optimal range); 4MP (`2688×1520`) `1/1.8"` CMOS, `4 mm F1.0` lens, 850 nm IR strobe |
+| **Evidence & Alert Actions** | Pushes 1–5 snapshots, 2–5 s video clips, or snapshot + clip via **MQTT(S)**, HTTP(S), or SMTP; microSD local storage up to 1 TB; audio-out deterrence |
+| **Off-Grid Power & Wake-Up** | Built-in `46.8 Wh` (`7.2 V / 6400 mAh`) battery, Type-C (`5 V`), optional solar power systems (`S100B55` / `S100B96`); **ActiveGuard** (`2.70 Wh/day`), **EcoSnap** (`1.29 Wh/day`), and **Standby** (`0.94 Wh/day`) modes with **MQTT remote wake-up** |
+| **Connectivity & Protection** | Built-in 4G LTE (Nano SIM) & Wi-Fi AP/STA, high-accuracy GPS, active tamper detection, **IP67** weatherproof (`-20 °C` to `60 °C` discharging), GDPR-ready |
+
+<p align="center">
+  <img src="docs/assets/sc411-alert-workflow.png" alt="Milesight SC411 AI Intrusion Detection and MQTT(S) Alert Workflow" width="100%" />
+</p>
 
 ## Core Features
 
 | Area | Capability |
 | --- | --- |
-| **Dual Native SDKs** | Independent C++17 (`libmosquitto`, SQLite, OpenSSL) and Python 3.10+ (`paho-mqtt`, stdlib `sqlite3`) implementations sharing identical protocol and storage semantics. |
+| **Dual Native SDKs** | Independent C++20 (`libmosquitto`, SQLite, OpenSSL) and Python 3.10+ (`paho-mqtt`, stdlib `sqlite3`) implementations sharing identical protocol and storage semantics. |
 | **Wake, Status & Alarms** | QoS 1 wake publishing with broker `PUBACK` tracking, live device online/status state, and incremental or long-polling alarm consumption. |
 | **Chunked Media Assembly** | Reassembles multi-part snapshots and video clips with MD5 verification into `<root>/<SN-or-MAC>/<YYYY>/<MM>/<DD>/<HH>/<kind>/<id>.<ext>` (UTC), backed by per-root SQLite indexing and independent snapshot/record quotas. |
 | **Security & Topic Governance** | TLS CA and hostname verification, strict storage path/extension containment, bounded in-memory queues, and documented broker ACL & SDK topic allowlists. |
@@ -34,7 +55,7 @@
 ```mermaid
 flowchart LR
     Cam["SC411 Cameras (Up to 64ch)"] -->|"Native MQTT (TLS / QoS 1)"| Broker["External MQTT Broker (ACL Allowlist)"]
-    Broker <-->|"Wake / Status / Alarms / Media Chunks"| SDK["SC411-MQTT-SDK (C++17 or Python)"]
+    Broker <-->|"Wake / Status / Alarms / Media Chunks"| SDK["SC411-MQTT-SDK (C++20 or Python)"]
     SDK --> Store["Local Media Store & SQLite Index"]
     SDK --> App["Your Application / Demo REST API (OpenAPI 1.3.0)"]
 ```
@@ -78,7 +99,7 @@ with Client(config) as client:
     print(client.wake(client.list_devices()[0].id, "example-1").state)
 ```
 
-### C++17 SDK (`0.2.0`) & Demos (Windows x64)
+### C++20 SDK (`0.2.0`) & Demos (Windows x64)
 
 From an MSVC x64 developer shell with CMake, Ninja, and Strawberry Perl:
 
@@ -95,6 +116,7 @@ For custom local CMake dependencies, TLS setup, reconnect handling, and demo usa
 
 | Item | Value |
 | --- | --- |
+| **Target Device** | [Milesight SC411](https://www.milesight.com/security/product/ai-pid) 4G Solar-powered Perimeter Sensing Camera (PIR + AOV + Edge AI) |
 | **Rated Capacity** | 64ch cameras · 300 msg/s sustained native MQTT throughput ([Specification](docs/Specification.md)) |
 | **SDK Versions** | C++ `0.2.0` (`SC411MQTTSDK::sc411_mqtt_sdk`) · Python `0.2.0` (`sc411-mqtt-sdk`, `py3-none-any`) |
 | **Demo REST Interface** | OpenAPI `1.3.0` ([`examples/openapi.json`](examples/openapi.json)) |
