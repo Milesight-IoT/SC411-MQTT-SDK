@@ -111,7 +111,7 @@ Archive layout is `<root>/<device_id>/<YYYY>/<MM>/<DD>/<HH>/<snapshot|record>/<m
 ## 6. Public Interfaces and Entry Points
 
 - **SDK API:** `Client` lifecycle, status/alarm queries, wake requests, event polling, media filtering/retrieval, and quota management are defined in [include/sc411_mqtt_sdk/client.h](../include/sc411_mqtt_sdk/client.h) and [python/client.py](../python/client.py).
-- **HTTP API:** `GET /healthz` exposes broker connection status and `media_queue` telemetry (`pending`, `peak_pending`, `dropped`). All `/v1/*` routes require `Authorization: Bearer <http.token>` (verified in constant time). See [examples/openapi.json](../examples/openapi.json) (`1.3.0`).
+- **HTTP API:** `GET /healthz` exposes broker connection status and `media_queue` telemetry (`pending`, `peak_pending`, `dropped`). All `/v1/*` routes require `Authorization: Bearer <http.token>` (verified in constant time). See [examples/openapi.json](../examples/openapi.json) (API version `0.3.0`).
 - **Demos:** Both Demos bind exclusively to `127.0.0.1` and are implemented in [examples/cpp/http_server.cpp](../examples/cpp/http_server.cpp), [examples/cpp/main.cpp](../examples/cpp/main.cpp), and [examples/python/sc411_demo/app.py](../examples/python/sc411_demo/app.py).
 
 ## 7. Verification

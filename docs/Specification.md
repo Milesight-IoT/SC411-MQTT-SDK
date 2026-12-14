@@ -3,9 +3,9 @@
 | Attribute | Value |
 | --- | --- |
 | **Product** | SC411-MQTT-SDK |
-| **C++ SDK Version** | `0.2.0` (`SC411MQTTSDK::sc411_mqtt_sdk`, C++20) |
-| **Python SDK Version** | `0.2.0` (`sc411-mqtt-sdk` / `sc411_mqtt_sdk`, Python ≥ 3.10) |
-| **Demo HTTP API** | OpenAPI `1.3.0` (loopback `127.0.0.1`) |
+| **C++ SDK Version** | `0.3.0` (`SC411MQTTSDK::sc411_mqtt_sdk`, C++20) |
+| **Python SDK Version** | `0.3.0` (`sc411-mqtt-sdk` / `sc411_mqtt_sdk`, Python ≥ 3.10) |
+| **Demo HTTP API** | `0.3.0` (loopback `127.0.0.1`) |
 | **Target Devices** | SC411 cameras using native SC411 MQTT protocol |
 | **License** | MIT ([LICENSE](../LICENSE)) |
 
@@ -83,7 +83,7 @@ In `adaptive` mode (default), alarms without a media manifest trigger no CGI tra
 - **HTTP PUT Upload Format (AWS S3):** Single-use CSPRNG 128-bit token endpoint `PUT /sc411-put/<token>` requiring `Content-Length > 0` (with optional `Expect: 100-continue`), streamed directly to `.incoming/put-<token>.part` and committed to the same SQLite index and archive layout upon completion.
 - **Archive Path:** `<root_dir>/<device_id>/<YYYY>/<MM>/<DD>/<HH>/<snapshot|record>/<media_id>.<ext>` using the UTC receipt timestamp.
 
-### Demo HTTP API Summary (OpenAPI `1.3.0`)
+### Demo HTTP API Summary (`0.3.0`)
 
 Both Demos bind exclusively to `127.0.0.1` and require `Authorization: Bearer <http.token>` on all `/v1/*` endpoints:
 
@@ -135,8 +135,8 @@ See [openapi.json](../examples/openapi.json) and the [User Manual](User-Manual.m
 
 | Component | Target Platform | Toolchain / Dependencies | Deliverable |
 | --- | --- | --- | --- |
-| **C++ SDK (`0.2.0`)** | Windows x64 | MSVC C++20, CMake ≥ 3.24, Ninja, OpenSSL `3.5.10`, Mosquitto (`99fa50f`), cJSON (`c859b25`), SQLite `3.53.4` | Static library `sc411_mqtt_sdk` (`SC411MQTTSDK::sc411_mqtt_sdk`) + headers under `include/sc411_mqtt_sdk/` |
-| **Python SDK (`0.2.0`)** | Cross-platform (`py3-none-any`) | Python ≥ 3.10, `setuptools >= 69`, `paho-mqtt >= 2.1, < 3` | `sc411_mqtt_sdk-0.2.0-py3-none-any.whl` |
+| **C++ SDK (`0.3.0`)** | Windows x64 | MSVC C++20, CMake ≥ 3.24, Ninja, OpenSSL `3.5.10`, Mosquitto (`99fa50f`), cJSON (`c859b25`), SQLite `3.53.4` | Static library `sc411_mqtt_sdk` (`SC411MQTTSDK::sc411_mqtt_sdk`) + headers under `include/sc411_mqtt_sdk/` |
+| **Python SDK (`0.3.0`)** | Cross-platform (`py3-none-any`) | Python ≥ 3.10, `setuptools >= 69`, `paho-mqtt >= 2.1, < 3` | `sc411_mqtt_sdk-0.3.0-py3-none-any.whl` |
 | **C++ Demo** | Windows x64 | Links `SC411MQTTSDK::sc411_mqtt_sdk` + Win32 / Winsock2 | `SC411-MQTT-Demo-windows-x64.zip` (`sc411_demo.exe`, DLLs, config, OpenAPI, notices) |
 | **Python Demo** | Cross-platform (Python ≥ 3.10) | `sc411_demo` module + offline `sc411_mqtt_sdk` & `paho_mqtt` wheels | `SC411-MQTT-Demo-python.zip` |
 
@@ -145,5 +145,5 @@ See [openapi.json](../examples/openapi.json) and the [User Manual](User-Manual.m
 - [Repository Overview & Build Guide](../README.md)
 - [User Manual](User-Manual.md)
 - [Detailed Design](Detailed-Design.md)
-- [Demo OpenAPI 1.3.0 Schema](../examples/openapi.json)
+- [Demo HTTP API 0.3.0 OpenAPI Schema](../examples/openapi.json)
 - [Changelog](../CHANGELOG.md)

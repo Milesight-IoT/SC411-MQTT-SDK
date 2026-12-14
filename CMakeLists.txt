@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(SC411MQTTSDK VERSION 0.2.0 LANGUAGES C CXX)
+project(SC411MQTTSDK VERSION 0.3.0 LANGUAGES C CXX)
 
 option(SC411_MQTT_SDK_BUILD_TESTS "Build the native smoke test when present" ON)
 option(SC411_MQTT_SDK_USE_LOCAL_DEPS "Use explicitly supplied local dependency artifacts" OFF)
