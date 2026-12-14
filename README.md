@@ -10,8 +10,8 @@
   </a>
 </p>
 
-[![SDK Version](https://img.shields.io/badge/SDK-v0.2.0-blue.svg)](CHANGELOG.md)
-[![OpenAPI](https://img.shields.io/badge/OpenAPI-v1.3.0-teal.svg)](examples/openapi.json)
+[![SDK Version](https://img.shields.io/badge/SDK-v0.3.0-blue.svg)](CHANGELOG.md)
+[![Demo REST API](https://img.shields.io/badge/Demo%20REST%20API-v0.3.0-teal.svg)](examples/openapi.json)
 [![Rated Throughput](https://img.shields.io/badge/Rated-64ch%20%C2%B7%20300%20msg%2Fs-brightgreen.svg)](docs/Specification.md)
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C.svg)](include/sc411_mqtt_sdk/client.h)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](pyproject.toml)
@@ -48,21 +48,32 @@ The [**Milesight SC411**](https://www.milesight.com/security/product/ai-pid) is 
 | **Wake, Status & Alarms** | QoS 1 wake publishing with broker `PUBACK` tracking, live device online/status state, and incremental or long-polling alarm consumption. |
 | **Adaptive General & AWS S3 Media Ingestion** | Automatically adapts per camera between General MQTT chunk/base64 push (`filePushMethod=0`) and AWS S3 presigned HTTP `PUT` upload (`filePushMethod=1`, `get.event.alarm.action` + `alarmUpload` + `alarmUploadResult`), backed by an embedded HTTP `PUT` listener, MD5 deduplication, per-root SQLite indexing, and independent snapshot/record quotas under `<root>/<SN-or-MAC>/<YYYY>/<MM>/<DD>/<HH>/<kind>/<id>.<ext>`. |
 | **Security & Topic Governance** | TLS CA and hostname verification, single-use random `PUT` tokens, strict storage path/extension containment, bounded in-memory queues, and documented broker ACL & SDK topic allowlists. |
-| **Reference Demos & REST API** | Ready-to-run Windows x64 C++ (desktop GUI + headless) and Python services exposing the same local REST API (`OpenAPI 1.3.0`) and application MQTT bridge. |
+| **Reference Demos & REST API** | Ready-to-run Windows x64 C++ (desktop GUI + headless) and Python services exposing the same local REST API (`0.3.0`) and application MQTT bridge. |
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    Cam["SC411 Cameras (Up to 64ch)"] -->|"Native MQTT (TLS / QoS 1)"| Broker["External MQTT Broker (ACL Allowlist)"]
-    Broker <-->|"Wake / Status / Alarms / Media Chunks"| SDK["SC411-MQTT-SDK (C++20 or Python)"]
-    SDK --> Store["Local Media Store & SQLite Index"]
-    SDK --> App["Your Application / Demo REST API (OpenAPI 1.3.0)"]
+    Cam["SC411 Cameras"]
+    Broker["External MQTT Broker"]
+    subgraph SDK["SC411-MQTT-SDK (C++20 or Python)"]
+        MQTT["MQTT Client"]
+        PUT["Embedded HTTP/HTTPS PUT Listener"]
+        Store["Local Media Store & SQLite Index"]
+        MQTT -->|"Assemble General MQTT media"| Store
+        PUT -->|"Stream and archive uploads"| Store
+    end
+    Cam <-->|"Native MQTT · QoS 1"| Broker
+    Broker <-->|"Wake, status, alarms, media and upload coordination"| MQTT
+    Cam -->|"AWS S3 mode · Direct HTTP/HTTPS PUT"| PUT
+    MQTT <-->|"Device state, alarms and wake commands"| App["Host Application or Demo REST API (0.3.0)"]
 ```
+
+In General mode, snapshots and clips travel through the MQTT broker. In AWS S3 mode, the SDK sends single-use upload URLs over MQTT and the camera uploads files directly to the SDK's embedded listener. Adaptive mode queries the camera's alarm action settings over MQTT to select the media path for each media-bearing alarm. Both paths archive media in the same local store and SQLite index.
 
 ## Quick Start
 
-### Python SDK (`0.2.0`)
+### Python SDK (`0.3.0`)
 
 Requires Python 3.10+:
 
@@ -99,7 +110,7 @@ with Client(config) as client:
     print(client.wake(client.list_devices()[0].id, "example-1").state)
 ```
 
-### C++20 SDK (`0.2.0`) & Demos (Windows x64)
+### C++20 SDK (`0.3.0`) & Demos (Windows x64)
 
 From an MSVC x64 developer shell with CMake, Ninja, and Strawberry Perl:
 
@@ -117,16 +128,16 @@ For custom local CMake dependencies, TLS setup, reconnect handling, and demo usa
 | Item | Value |
 | --- | --- |
 | **Target Device** | [Milesight SC411](https://www.milesight.com/security/product/ai-pid) 4G Solar-powered Perimeter Sensing Camera (PIR + AOV + Edge AI) |
-| **Rated Capacity** | 64ch cameras · 300 msg/s sustained native MQTT throughput ([Specification](docs/Specification.md)) |
-| **SDK Versions** | C++ `0.2.0` (`SC411MQTTSDK::sc411_mqtt_sdk`) · Python `0.2.0` (`sc411-mqtt-sdk`, `py3-none-any`) |
-| **Demo REST Interface** | OpenAPI `1.3.0` ([`examples/openapi.json`](examples/openapi.json)) |
+| **Rated Capacity** | 128 cameras with HTTP/HTTPS PUT media or 64 cameras with MQTT media · 300 msg/s sustained MQTT throughput ([Specification](docs/Specification.md)) |
+| **SDK Versions** | C++ `0.3.0` (`SC411MQTTSDK::sc411_mqtt_sdk`) · Python `0.3.0` (`sc411-mqtt-sdk`, `py3-none-any`) |
+| **Demo REST Interface** | API version `0.3.0` ([OpenAPI schema](examples/openapi.json)) |
 | **Reconnect Policy** | Explicit application-driven reconnect on `disconnected` event or `/healthz` (`connected: false`) |
 
 ## Documentation
 
 | Document | Description |
 | --- | --- |
-| [Technical Specification](docs/Specification.md) | Rated 64ch / 300 msg/s performance envelope, limits, storage & security requirements |
+| [Technical Specification](docs/Specification.md) | Rated camera capacity for both media paths, MQTT throughput, storage and security requirements |
 | [User Manual](docs/User-Manual.md) | Installation, configuration, HTTP API, 64-camera deployment, and troubleshooting |
 | [Broker ACL & Topic Allowlists](docs/User-Manual.md#broker-acl-and-sdk-topic-allowlists) | Least-privilege MQTT broker ACLs for SC411 devices and SDK/demo clients |
 | [Detailed Design](docs/Detailed-Design.md) | Native protocol mapping, threading/concurrency model, and SQLite media assembly |

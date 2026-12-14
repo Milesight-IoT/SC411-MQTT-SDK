@@ -4,7 +4,7 @@
 
 SC411-MQTT-SDK enables local applications to integrate with SC411 cameras through an existing MQTT broker. It provides standalone C++ and Python SDKs along with a ready-to-run Windows x64 GUI Demo and a Python CLI Demo. Both Demos expose the same loopback HTTP API and application MQTT wake interface.
 
-This manual corresponds to OpenAPI **1.3.0** and SDK version **0.2.0**. See the [Specification](Specification.md) for the rated **64ch camera / 300 msg/s** performance envelope and system limits. Download `SC411-MQTT-Demo-windows-x64.zip` or `SC411-MQTT-Demo-python.zip` from GitHub Releases (or build from source), configure `config.json` as described below, and run.
+This manual corresponds to the Demo HTTP API and SDK version **0.3.0**. See the [Specification](Specification.md) for the rated performance envelope (**128ch HTTP/HTTPS PUT** / **64ch MQTT media at 300 msg/s**) and system limits. Download `SC411-MQTT-Demo-windows-x64.zip` or `SC411-MQTT-Demo-python.zip` from GitHub Releases (or build from source), configure `config.json` as described below, and run.
 
 - **Device discovery and status queries.** When multiple cameras report to the same broker, the Demo discovers devices automatically from their native status or alarm messages, builds a device list, and stores each device's latest status. Applications can query by device ID without managing raw MQTT topic mappings.
 - **Alarm ingestion.** Dashboards or backend services can fetch per-device alarms or consume new alarms across devices using incremental `GET /v1/alarms` reads and long polling. Saving the returned `next_cursor` allows resumable reading without diffing full lists.

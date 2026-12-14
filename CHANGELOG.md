@@ -3,6 +3,27 @@
 All notable user-facing changes to **SC411-MQTT-SDK** are documented in this file.
 The format is based on [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.0] - 2026-12-14
+
+Added adaptive SC411 AWS S3 HTTP/HTTPS `PUT` media ingestion alongside General MQTT delivery. The C++ SDK, Python SDK, and Demo REST API are version `0.3.0`.
+
+### Added
+
+- **Adaptive General & AWS S3 Media Ingestion:** Added `MediaPushMode` (`adaptive`, `general`, `aws_s3`) and `HttpUploadConfig` (`bind_host`, `port`, `advertise_host`, `advertise_port`, `advertise_scheme`, `request_ttl_ms`, `cgi_timeout_ms`, `tls_cert_file`, `tls_key_file`) across C++ and Python SDKs and Demos.
+- **Embedded HTTP/HTTPS PUT Listener:** Added `src/put_listener.h/.cpp` (OpenSSL TLS 1.2+) and `python/put_listener.py` (Python `ssl` TLS 1.2+) with single-use 128-bit CSPRNG upload tokens, streaming MD5 digest calculation, 32 worker threads, a 256-socket accept queue, and `64 KiB` reusable I/O buffers.
+- **Atomic File Promotion (`ingest_file`):** Direct zero-copy promotion (`MoveFileExW` / `os.replace`) from `.incoming/put-<token>.part` into the SQLite media index (`WAL` + `PRAGMA synchronous=NORMAL`), preserving identical archive paths and snapshot/record quotas.
+- **128ch HTTP/HTTPS PUT Capacity Spec:** Documented rated concurrency of **128 channels (`128ch`)** for HTTP/HTTPS `PUT` media ingestion and **64 channels (`64ch`)** at `300 msg/s` for General MQTT media in [Specification](docs/Specification.md).
+
+### Changed
+
+- Split `process_upload_task` and upload target pre-checks so `storage_mutex` and main client locks are never nested on the hot path, while coalescing identical in-flight `get.event.alarm.action` CGI probes.
+- Bundled `libssl-3-x64.dll` and OpenSSL license notices in `cmake/build_independent_sdk.ps1` and `cmake/build_demos.ps1`; generalized CMake dependency library matching and added non-Windows `Threads::Threads` linkage.
+
+### Fixed
+
+- Bounded all long-lived upload, CGI, directory, and alarm extraction caches/queues (`created_dirs_`, `uploads_`, `upload_targets`, `upload_queue`, `pending_cgi`, `cgi_timeout_until`, max 32 snapshots/alarm).
+- Prevented upload cancellation/failure race conditions, guarded C++ `SSL_shutdown` state on half-closed sockets, wiped PEM private-key buffers via `OPENSSL_cleanse`, enabled `SO_EXCLUSIVEADDRUSE` on Windows sockets, enforced symlink-safe parent directory checks in both storage engines, and tolerated post-commit `OSError` during old-file eviction unlinks.
+
 ## [0.2.0] - 2026-12-03
 
 First public GitHub release. Current component versions are C++ SDK `0.2.0`,
