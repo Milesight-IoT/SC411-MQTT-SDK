@@ -2,7 +2,7 @@
 
 ## 1. Scope
 
-This document describes the architecture of the C++ SDK, the pure-Python SDK, and both reference Demo applications. Devices communicate using native SC411 MQTT messages. The Demos expose a loopback HTTP API for local application integration and an application-side MQTT wake interface. Legacy HTTP-over-MQTT CGI conversion topics are not used. Rated concurrency and throughput targets (**64ch cameras / 300 msg/s**) are specified in [Specification](Specification.md).
+This document describes the architecture of the C++ SDK, the pure-Python SDK, and both reference Demo applications. Devices communicate using native SC411 MQTT messages—supporting both General MQTT chunked/Base64 delivery and AWS S3 HTTP `PUT` delivery via adaptive per-event detection (`get.event.alarm.action`) or explicit mode selection. The Demos expose a loopback HTTP API for local application integration and an application-side MQTT wake interface. Rated concurrency and throughput targets (**64ch cameras / 300 msg/s**) are specified in [Specification](Specification.md).
 
 ```mermaid
 flowchart LR
@@ -26,7 +26,9 @@ Let `<alarm_root>` be a camera's configured or discovered native alarm root topi
 
 - `<alarm_root>` receives alarm JSON payloads. The SDK extracts `event_id`, `event_type`, device ID, receipt timestamp, and raw JSON.
 - `<alarm_root>/status` receives status JSON payloads. The SDK stores the latest status per device and updates `last_seen_at_ms`.
-- `<alarm_root>/snapshot` and `<alarm_root>/record` receive snapshot and video media payloads.
+- `<alarm_root>/snapshot` and `<alarm_root>/record` receive snapshot and video media payloads in General mode.
+- `<alarm_root>/message` and `<alarm_root>/result` carry `alarmUpload` PUT URLs and `alarmUploadResult` delivery reports in AWS S3 mode.
+- `<alarm_root>/api/v1/uplink` and `<alarm_root>/api/v1/downlink` are used in `adaptive` mode to query `get.event.alarm.action` when a media-bearing alarm arrives, distinguishing General (`filePushMethod=0`) from AWS S3 (`filePushMethod=1`) per camera and per event type without blocking the MQTT callback loop.
 - `<wake_prefix>/wake/<normalized_mac>` receives native wake commands published by the SDK (`"wake"`, QoS 1, `retain=false`). Application-side `<app_topic>/wake/request` and `<app_topic>/wake/result` topics allow external services to submit and observe wake requests.
 
 The Demos start with an empty device registry. When a status or alarm payload carries a valid MAC address, the SDK normalizes it into a 12-character uppercase hexadecimal ID and records `sn` / `serial_number` if present. Direct SDK integration also supports static `DeviceConfig` entries selecting either MAC or serial number as the public device ID. Native wake topics always use the normalized MAC. Media payloads without embedded identity fields are attributed via their discovered or configured `<alarm_root>`; if conflicting device identities appear on the same `<alarm_root>`, the SDK rejects ambiguous identity-less media on that topic. Each camera should therefore be assigned a unique alarm root. Auto-discovery enforces a cap of 512 discovered devices per instance.
@@ -94,11 +96,15 @@ flowchart TD
     Final --> Ready["Emit media_ready; available for list and download"]
 ```
 
-Media payloads support two wire formats:
-1. **Binary chunked:** 4-byte header length (big- or little-endian), UTF-8 JSON header (`Content-Type`, `X-Event-ID`, `X-File-Name`, `X-File-MD5`, `Content-Range: start-end/total`), and raw chunk bytes. Supports variable-length, out-of-order, and duplicate retransmitted fragments.
-2. **Whole-file JSON:** `event_id`, `filename`, and `base64` fields.
+Media payloads enter the same SQLite `media` index and archive layout through two ingestion paths:
+1. **General MQTT (`ingest`):**
+   - **Binary chunked:** 4-byte header length (big- or little-endian), UTF-8 JSON header (`Content-Type`, `X-Event-ID`, `X-File-Name`, `X-File-MD5`, `Content-Range: start-end/total`), and raw chunk bytes. Supports variable-length, out-of-order, and duplicate retransmitted fragments.
+   - **Whole-file JSON:** `event_id`, `filename`, and `base64` fields.
+2. **AWS S3 HTTP/HTTPS PUT (`ingest_file`):**
+   - An embedded HTTP/HTTPS `PUT /sc411-put/<token>` listener (`src/put_listener.h`, `src/put_listener.cpp`, `python/put_listener.py`, optional TLS 1.2+ via OpenSSL `SSL_CTX` / Python `ssl.SSLContext` when `tls_cert_file` and `tls_key_file` are configured) reserves single-use 128-bit CSPRNG tokens with TTL (`request_ttl_ms`) when `filePushMethod = 1` (or `mode = aws_s3`).
+   - Camera uploads with `Content-Length` (and optional `Expect: 100-continue`) stream into `.incoming/put-<token>.part` while computing streaming MD5 in a bounded 32-worker pool with fixed per-worker buffers, then commit atomically through `Storage::ingest_file` under `storage_mutex` using SQLite WAL (`PRAGMA synchronous=NORMAL`), O(1) in-memory quota accounting, bounded `created_dirs_` cache (`4096` entries), and `EventKind::media_ready` notification. All upload queues, active targets, and per-alarm snapshot extraction counts (`<= 32`) are hard-bounded, and adaptive CGI queries coalesce identical in-flight requests with short offline-timeout backoff. Failed `alarmUploadResult` messages cancel uncommitted/active tokens so cancelled uploads cannot be resurrected or re-committed.
 
-Before writing an overlapping chunk to `.incoming/<hash>.part`, both C++ and Python read and compare overlapping byte ranges in **64 KiB** chunks, rejecting conflicting data, and coalesce contiguous/overlapping intervals in `assemblies.ranges`. Concurrent incomplete assemblies are capped at 256, and `min_free_bytes` is checked prior to inserting a new assembly. Filenames are sanitized against a strict allowlist (`.jpg`/`.jpeg`/`.png` for snapshots; `.mp4`/`.mkv`/`.avi`/`.ts`/`.mov` for recordings, defaulting to `.jpg`/`.mp4` otherwise), and all SQLite-derived paths are verified to stay within `storage.root_dir`.
+Before writing an overlapping chunk to `.incoming/<hash>.part`, both C++ and Python read and compare overlapping byte ranges in **64 KiB** chunks, rejecting conflicting data, and coalesce contiguous/overlapping intervals in `assemblies.ranges`. When a non-conflicting duplicate chunk is already fully covered by `assemblies.ranges`, both SDKs return immediately after overlap verification, skipping redundant `.part` disk writes and SQLite `UPDATE` transactions. Concurrent incomplete assemblies are capped at 256, and `min_free_bytes` is checked prior to inserting a new assembly. Filenames are sanitized against a strict allowlist (`.jpg`/`.jpeg`/`.png` for snapshots; `.mp4`/`.mkv`/`.avi`/`.ts`/`.mov` for recordings, defaulting to `.jpg`/`.mp4` otherwise), and all SQLite-derived paths are verified to stay within `storage.root_dir`.
 
 Archive layout is `<root>/<device_id>/<YYYY>/<MM>/<DD>/<HH>/<snapshot|record>/<media_id>.<ext>` using the UTC timestamp of the first received chunk. An OS file lock (`.sc411-media.lock`) prevents multiple processes from opening the same root concurrently. On startup, `Storage` reconciles interrupted renames and removes stale index entries. Both SDKs expose `get_storage_quotas()` and `set_storage_quotas()`, updating the active storage quotas under lock coordination without rewriting `config.json`.
 
@@ -110,4 +116,4 @@ Archive layout is `<root>/<device_id>/<YYYY>/<MM>/<DD>/<HH>/<snapshot|record>/<m
 
 ## 7. Verification
 
-The independent build scripts execute 5 C++ CTest cases (`tests/native_smoke.cpp`), 12 Python storage unit tests (`tests/python_storage_test.py`), and 6 installed-wheel MQTT/TLS/burst tests (`tests/python_smoke.py`). Both packaged Demos are verified end-to-end against an isolated ACL-enabled Mosquitto broker via [tests/demo_smoke.py](../tests/demo_smoke.py), covering dual-camera discovery, alarm cursors, long-poll timeout and 8-slot concurrency limits, restart cursor invalidation (`410`), dynamic quotas, wake requests, and media downloads. Always validate end-to-end behavior against target SC411 camera firmware before field deployment.
+The independent build scripts execute 9 C++ CTest cases (`tests/native_smoke.cpp`, including `dual-push`, `aws-s3`, `general`, and `https-s3`), 15 Python storage/validation unit tests (`tests/python_storage_test.py`), and 10 installed-wheel MQTT/TLS/HTTPS/burst tests (`tests/python_smoke.py`). Both packaged Demos are verified end-to-end against an isolated ACL-enabled Mosquitto broker via [tests/demo_smoke.py](../tests/demo_smoke.py), covering dual-camera discovery, dual-push General/AWS S3 switching, alarm cursors, long-poll timeout and 8-slot concurrency limits, restart cursor invalidation (`410`), dynamic quotas, wake requests, and media downloads. Always validate end-to-end behavior against target SC411 camera firmware before field deployment.

@@ -61,6 +61,7 @@ bool storage_contract(const std::filesystem::path& parent) {
   }
 
   detail::Storage store(config);
+  if (store.ingest("AABBCCDDEE02", MediaKind::record, fragment(3, 5), first_seen + 1000)) return false;
   const auto record = store.ingest("AABBCCDDEE02", MediaKind::record, fragment(0, 2), first_seen + 2000);
   if (!record || record->received_at_ms != first_seen ||
       record->relative_path.generic_string().find("AABBCCDDEE02/2026/12/01/23/record/") != 0) return false;
@@ -116,6 +117,8 @@ bool storage_negative_contract(const std::filesystem::path& parent) {
   if (!bad_checksum) return false;
 
   if (store.ingest("negative", MediaKind::record, fragment(0, 2), now)) return false;
+  if (store.ingest("negative", MediaKind::record, fragment(0, 2), now + 1)) return false;
+  if (store.ingest("negative", MediaKind::record, fragment(1, 2), now + 1)) return false;
   auto conflict = fragment(0, 2);
   conflict.back() = static_cast<char>(conflict.back() ^ 1);
   bool conflicting_range = false;
@@ -274,8 +277,49 @@ int main() {
   const auto scenario = env_or("SC411_TEST_SCENARIO", "success");
   if (scenario == "bad-ca" || scenario == "bad-hostname") return run_tls_fault(config);
 
+  {
+    auto bad = config;
+    bad.http_upload.tls_cert_file = "only-cert.pem";
+    try { sc411::Client check(bad); return 34; } catch (const std::invalid_argument&) {}
+
+    bad = config;
+    bad.http_upload.advertise_scheme = "http";
+    bad.http_upload.tls_cert_file = "cert.pem";
+    bad.http_upload.tls_key_file = "key.pem";
+    try { sc411::Client check(bad); return 35; } catch (const std::invalid_argument&) {}
+
+    bad = config;
+    bad.http_upload.advertise_scheme = "https";
+    bad.http_upload.advertise_host.clear();
+    try { sc411::Client check(bad); return 36; } catch (const std::invalid_argument&) {}
+
+    bad = config;
+    bad.http_upload.advertise_host = "127.0.0.1/evil";
+    try { sc411::Client check(bad); return 37; } catch (const std::invalid_argument&) {}
+  }
+
+  if (scenario == "general") {
+    config.http_upload.mode = sc411::MediaPushMode::general;
+  } else if (scenario == "aws-s3") {
+    config.http_upload.mode = sc411::MediaPushMode::aws_s3;
+  } else if (scenario == "https-s3") {
+    config.http_upload.mode = sc411::MediaPushMode::aws_s3;
+    config.http_upload.advertise_scheme = "https";
+    config.http_upload.advertise_host = "127.0.0.1";
+    config.http_upload.tls_cert_file = env_or("SC411_TEST_UPLOAD_CERT", "");
+    config.http_upload.tls_key_file = env_or("SC411_TEST_UPLOAD_KEY", "");
+  }
+
   sc411::Client client(std::move(config));
   client.start();
+  if (scenario == "general" && client.http_upload_port() != 0) {
+    std::cerr << "general mode should not start HTTP upload listener\n";
+    return 30;
+  }
+  if (scenario != "general" && client.http_upload_port() == 0) {
+    std::cerr << "HTTP upload listener port was not assigned\n";
+    return 31;
+  }
   if (!wait_for([&] { return client.connected(); }, 5000)) {
     std::cerr << "client did not connect\n";
     return 1;
@@ -317,6 +361,36 @@ int main() {
       second_wake.state != sc411::WakeState::broker_acknowledged) {
     std::cerr << "MAC-derived device wake was not accepted\n";
     return 11;
+  }
+
+  if (scenario == "dual-push" || scenario == "aws-s3" || scenario == "https-s3") {
+    const std::size_t expected_cam1 = scenario == "dual-push" ? 5 : 2;
+    bool saw_upload_fail = false;
+    bool ready = wait_for([&] {
+      for (const auto& event : client.poll_events(100)) {
+        if (event.kind == sc411::EventKind::error &&
+            event.detail.find("curl res: 7") != std::string::npos) {
+          saw_upload_fail = true;
+        }
+      }
+      return client.list_media({"SC411-SN-001"}).size() == expected_cam1 &&
+             client.list_media({"AABBCCDDEE02"}).size() == 1 &&
+             (scenario != "dual-push" || saw_upload_fail);
+    }, 15000);
+    if (!ready) {
+      std::cerr << "dual-push/aws-s3 media did not complete in time\n";
+      return 32;
+    }
+    const auto cam1_media = client.list_media({"SC411-SN-001"});
+    for (const auto& item : cam1_media) {
+      if (!std::filesystem::exists(root / item.relative_path) || item.size_bytes == 0) {
+        std::cerr << "S3/dual-push stored file missing\n";
+        return 33;
+      }
+    }
+    client.stop();
+    std::cout << "native " << scenario << " smoke passed\n";
+    return 0;
   }
 
   bool got_status = false;

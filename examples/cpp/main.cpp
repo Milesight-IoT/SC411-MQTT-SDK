@@ -91,6 +91,15 @@ std::string optional_string(const cJSON* value, const char* name) {
     return cJSON_IsString(field) && field->valuestring ? field->valuestring : std::string{};
 }
 
+std::optional<std::string> optional_typed_string(const cJSON* value, const char* prefix, const char* name) {
+    const auto* field = cJSON_GetObjectItemCaseSensitive(value, name);
+    if (field == nullptr) return std::nullopt;
+    if (!cJSON_IsString(field) || !field->valuestring) {
+        throw std::runtime_error(std::string(prefix) + "." + name + " must be a string");
+    }
+    return std::string(field->valuestring);
+}
+
 std::uint64_t require_number(const cJSON* value, const char* name) {
     const auto* field = cJSON_GetObjectItemCaseSensitive(value, name);
     if (!cJSON_IsNumber(field) || !std::isfinite(field->valuedouble) || field->valuedouble < 0 ||
@@ -164,6 +173,62 @@ Settings read_settings(const std::filesystem::path& path) {
         require_bounded_number(storage, "assembly_timeout_ms", 1, 9007199254740991ULL));
     if (cJSON_GetObjectItemCaseSensitive(storage, "min_free_bytes") != nullptr) {
         settings.sdk.storage.min_free_bytes = require_number(storage, "min_free_bytes");
+    }
+
+    if (const auto* upload = cJSON_GetObjectItemCaseSensitive(json.get(), "http_upload");
+        upload != nullptr) {
+        if (!cJSON_IsObject(upload)) {
+            throw std::runtime_error("Configuration field http_upload must be a JSON object");
+        }
+        if (const auto* enabled = cJSON_GetObjectItemCaseSensitive(upload, "enabled");
+            enabled != nullptr) {
+            if (!cJSON_IsBool(enabled)) {
+                throw std::runtime_error("http_upload.enabled must be a boolean");
+            }
+            settings.sdk.http_upload.enabled = cJSON_IsTrue(enabled);
+        }
+        if (const auto mode = optional_typed_string(upload, "http_upload", "mode"); mode.has_value()) {
+            if (*mode == "adaptive") settings.sdk.http_upload.mode = sc411::MediaPushMode::adaptive;
+            else if (*mode == "general") settings.sdk.http_upload.mode = sc411::MediaPushMode::general;
+            else if (*mode == "aws_s3") settings.sdk.http_upload.mode = sc411::MediaPushMode::aws_s3;
+            else throw std::runtime_error("http_upload.mode must be adaptive, general, or aws_s3");
+        }
+        if (const auto bind_host = optional_typed_string(upload, "http_upload", "bind_host");
+            bind_host.has_value()) {
+            settings.sdk.http_upload.bind_host = *bind_host;
+        }
+        if (cJSON_GetObjectItemCaseSensitive(upload, "port") != nullptr) {
+            settings.sdk.http_upload.port = static_cast<std::uint16_t>(
+                require_bounded_number(upload, "port", 0, 65535));
+        }
+        if (const auto advertise_host = optional_typed_string(upload, "http_upload", "advertise_host");
+            advertise_host.has_value()) {
+            settings.sdk.http_upload.advertise_host = *advertise_host;
+        }
+        if (cJSON_GetObjectItemCaseSensitive(upload, "advertise_port") != nullptr) {
+            settings.sdk.http_upload.advertise_port = static_cast<std::uint16_t>(
+                require_bounded_number(upload, "advertise_port", 0, 65535));
+        }
+        if (const auto scheme = optional_typed_string(upload, "http_upload", "advertise_scheme");
+            scheme.has_value()) {
+            settings.sdk.http_upload.advertise_scheme = *scheme;
+        }
+        if (cJSON_GetObjectItemCaseSensitive(upload, "request_ttl_ms") != nullptr) {
+            settings.sdk.http_upload.request_ttl_ms = static_cast<std::int64_t>(
+                require_bounded_number(upload, "request_ttl_ms", 1, 86400000ULL));
+        }
+        if (cJSON_GetObjectItemCaseSensitive(upload, "cgi_timeout_ms") != nullptr) {
+            settings.sdk.http_upload.cgi_timeout_ms = static_cast<std::int64_t>(
+                require_bounded_number(upload, "cgi_timeout_ms", 1, 60000ULL));
+        }
+        if (const auto cert = optional_typed_string(upload, "http_upload", "tls_cert_file");
+            cert.has_value() && !cert->empty()) {
+            settings.sdk.http_upload.tls_cert_file = std::filesystem::u8path(*cert);
+        }
+        if (const auto key = optional_typed_string(upload, "http_upload", "tls_key_file");
+            key.has_value() && !key->empty()) {
+            settings.sdk.http_upload.tls_key_file = std::filesystem::u8path(*key);
+        }
     }
 
     const auto* http = require_object(json.get(), "http");

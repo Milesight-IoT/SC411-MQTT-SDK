@@ -90,11 +90,11 @@ $wheelPython = Join-Path $deps 'native-python-verify/Scripts/python.exe'
 Invoke-Checked $wheelPython @('-m', 'unittest', 'discover', '-s', "$root/tests",
     '-p', 'python_storage_test.py')
 $wheelSmoke = @($runner, '--exe', $wheelPython, '--script', "$root/tests/python_smoke.py", '--mosquitto', $broker)
-foreach ($case in @('success', 'protocol')) {
+foreach ($case in @('success', 'protocol', 'dual-push', 'aws-s3', 'general')) {
     Write-Host "Python MQTT: $case"
     Invoke-Checked $Python ($wheelSmoke + @('--scenario', $case))
 }
-foreach ($case in @('success', 'bad-ca', 'bad-hostname', 'burst')) {
+foreach ($case in @('success', 'bad-ca', 'bad-hostname', 'https-s3', 'burst')) {
     Write-Host "Python TLS: $case"
     Invoke-Checked $Python ($wheelSmoke + @('--openssl', $openssl, '--scenario', $case))
 }

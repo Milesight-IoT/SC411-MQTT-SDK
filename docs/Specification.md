@@ -15,11 +15,13 @@ SC411-MQTT-SDK provides standalone C++ and pure-Python client SDKs—along with 
 
 ```mermaid
 flowchart LR
-    C["64ch SC411 Cameras"] -->|"Native MQTT QoS 1 (<= 300 msg/s)"| B["External MQTT Broker"]
+    C["SC411 Cameras<br/>128ch HTTP/HTTPS PUT · 64ch MQTT"] -->|"Native MQTT QoS 1 (<= 300 msg/s)"| B["External MQTT Broker"]
+    C -->|"Presigned PUT (AWS S3 / Adaptive)"| P["Embedded PutListener (32 workers, TLS 1.2+)"]
     B -->|"Subscribe: status, alarm, snapshot, record"| W["SDK MQTT Worker"]
     W -->|"Bounded queue (4,096 chunks / 256 MiB)"| S["Background Storage Writer"]
-    S -->|"64 KiB overlap check + MD5 + Quota"| D["Local Archive and SQLite Index"]
-    W -->|"Native wake (QoS 1)"| B
+    P -->|"64 KiB stream + MD5 + atomic move"| D["Local Archive and SQLite Index"]
+    S -->|"64 KiB overlap check + MD5 + Quota"| D
+    W -->|"Native wake & alarmUpload (QoS 1)"| B
     W <-->|"In-memory state and alarm feed"| H["Host App SDK or Demo HTTP API (127.0.0.1)"]
 ```
 
@@ -27,26 +29,27 @@ flowchart LR
 
 | Metric | Rated Specification | Notes |
 | --- | --- | --- |
-| **Concurrent Cameras** | **64 channels (`64ch`)** | Per SDK / Demo instance with independent per-camera alarm root topics |
-| **Sustained Throughput** | **300 msg/s** | Native MQTT QoS 1 aggregate rate across status, alarms, and media chunks |
-| **SDK Queue Loss (at Rated Load)** | **0 dropped chunks** | Bounded write queue absorbs short transmit bursts without blocking MQTT callbacks |
-| **Data Integrity** | **100% byte & MD5 match** | Optional `X-File-MD5` verified before atomic promotion into archive |
+| **Concurrent Cameras (HTTP/HTTPS PUT)** | **128 channels (`128ch`)** | AWS S3 / Adaptive HTTP or HTTPS `PUT` media ingestion per SDK or Demo instance with independent per-camera alarm root topics |
+| **Concurrent Cameras (MQTT Media)** | **64 channels (`64ch`)** | General native MQTT chunked / Base64 media ingestion per SDK or Demo instance with independent per-camera alarm root topics |
+| **Sustained MQTT Throughput** | **300 msg/s** | Native MQTT QoS 1 aggregate rate across status, alarms, control messages, and General media chunks |
+| **SDK Loss (at Rated Load)** | **0 dropped events / chunks** | Bounded MQTT write queue and bounded `PutListener` pool absorb short bursts without blocking MQTT callbacks |
+| **Data Integrity** | **100% byte & MD5 match** | Optional `X-File-MD5` (MQTT) or streaming MD5 (HTTP/HTTPS `PUT`) verified before atomic promotion into archive |
 
 ### Reference Benchmark Evidence
 
-The rated **64ch / 300 msg/s** specification is backed by local 64-camera QoS 1 stress testing against both headless Demos (Windows, Intel Core Ultra 7 255H, ~32 GB RAM, NVMe SSD, local Mosquitto broker):
+- **HTTP / HTTPS PUT (`128ch` Rated Capacity):** In AWS S3 / Adaptive HTTP and HTTPS `PUT` mode, media binaries bypass the MQTT broker and stream directly from cameras into the embedded `PutListener` (`32` worker threads, `256`-socket accept queue, `64 KiB` per-worker buffers, single SQLite WAL transaction per file), enabling a single SDK or Demo instance to sustain **128 concurrent cameras** cleanly under typical alarm intervals.
+- **MQTT Media (`64ch / 300 msg/s` Rated Capacity):** Backed by local 64-camera QoS 1 stress testing against both headless Demos (Windows, Intel Core Ultra 7 255H, ~32 GB RAM, NVMe SSD, local Mosquitto broker):
+  - **Sustained Paced Workload (~277 msg/s average, paced at 600 msg/s bursts):** 64 independent camera clients each generated a 1 MiB snapshot and a 1 MiB MP4 recording every 10 seconds (**128 files/round**, 18 chunks/file at up to 60 KiB + ~20% QoS 1 `DUP` retransmissions = **2,766 messages/round**). Across 10 rounds, both C++ and Python Demos saved **1,280/1,280 files** with **`media_queue.dropped = 0`** and 100% MD5 verification (C++: 5.24–13.64 s/round, peak `pending` 2,622; Python: 7.89–9.01 s/round, peak `pending` 1,343).
+  - **Unthrottled Simultaneous Burst Behavior:** When all 64 cameras upload simultaneously over MQTT without transmit pacing, broker-side delivery drops occur before reaching the SDK (C++: 65/128 files; Python: 1/128 files). Field deployments targeting `64ch` MQTT media should stagger camera reporting windows or pace peak publish rates at the device/broker tier, and monitor `GET /healthz` (`media_queue`) alongside broker logs.
 
-- **Sustained Paced Workload (~277 msg/s average, paced at 600 msg/s bursts):** 64 independent camera clients each generated a 1 MiB snapshot and a 1 MiB MP4 recording every 10 seconds (**128 files/round**, 18 chunks/file at up to 60 KiB + ~20% QoS 1 `DUP` retransmissions = **2,766 messages/round**). Across 10 rounds, both C++ and Python Demos saved **1,280/1,280 files** with **`media_queue.dropped = 0`** and 100% MD5 verification (C++: 5.24–13.64 s/round, peak `pending` 2,622; Python: 7.89–9.01 s/round, peak `pending` 1,343).
-- **Unthrottled Simultaneous Burst Behavior:** When all 64 cameras upload simultaneously without transmit pacing, broker-side delivery drops occur before reaching the SDK (C++: 65/128 files; Python: 1/128 files). Field deployments targeting 64ch should stagger camera reporting windows or pace peak publish rates at the device/broker tier, and monitor `GET /healthz` (`media_queue`) alongside broker logs.
-
-### Recommended Host Environment (64ch / 300 msg/s)
+### Recommended Host Environment (Rated Capacity)
 
 | Resource | Recommended Minimum |
 | --- | --- |
 | **CPU** | x64 multi-core processor (8+ logical cores recommended when co-hosting the broker) |
 | **Memory** | ≥ 16 GB RAM (32 GB recommended for co-hosted broker + 256 MiB SDK queue headroom) |
 | **Storage** | Local NVMe SSD (exclusive writable directory per SDK instance) |
-| **Broker** | External MQTT v3.1.1 broker sized for 64+ QoS 1 clients and 300+ msg/s fan-in |
+| **Broker & Network** | External MQTT v3.1.1 broker sized for `128+` control connections (`128ch` PUT) or `64+` high-throughput QoS 1 media clients at `300+ msg/s` (`64ch` MQTT media) |
 
 ## 3. Protocol and Functional Specifications
 
@@ -62,19 +65,23 @@ The rated **64ch / 300 msg/s** specification is backed by local 64-camera QoS 1 
 | --- | --- | --- |
 | Device → SDK | `<alarm_root>` | Alarm JSON (`event_id`, `event_type`, `mac`/`mac_address`, optional `sn`/`serial_number`) |
 | Device → SDK | `<alarm_root>/status` | Device status JSON (`mac`/`mac_address`, optional `sn`/`serial_number`) |
-| Device → SDK | `<alarm_root>/snapshot` | Binary chunked frame or Base64 JSON snapshot |
-| Device → SDK | `<alarm_root>/record` | Binary chunked frame or Base64 JSON video recording |
+| Device → SDK | `<alarm_root>/snapshot` | Binary chunked frame or Base64 JSON snapshot (General mode) |
+| Device → SDK | `<alarm_root>/record` | Binary chunked frame or Base64 JSON video recording (General mode) |
+| SDK → Device | `<alarm_root>/message` | `alarmUpload` JSON with single-use HTTP `PUT` URLs (AWS S3 mode) |
+| Device → SDK | `<alarm_root>/result` | `alarmUploadResult` JSON reporting per-item PUT status (AWS S3 mode) |
+| SDK ↔ Device | `<alarm_root>/api/v1/uplink`<br>`<alarm_root>/api/v1/downlink` | Per-event `get.event.alarm.action` CGI-over-MQTT query in `adaptive` mode when an alarm carries a media manifest (`snapshot` / `video_clip`) |
 | SDK → Device | `<wake_prefix>/wake/<MAC>` | `"wake"` (`QoS 1`, `retain=false`); `<MAC>` is 12-char uppercase hex |
 | App → SDK | `<app_topic>/wake/request` | JSON `{"device_id":"...","request_id":"...","expires_at_ms":0}` (`retain=false` only) |
 | SDK → App | `<app_topic>/wake/result` | JSON wake state (`accepted`, `broker_acknowledged`, `failed`, `expired`, `delivery_unknown`) |
 
-Legacy `/api/v1/uplink` and `/api/v1/downlink` CGI-over-MQTT topics are explicitly ignored and never published. For broker-side device/SDK ACL rules and SDK-side topic allowlists, see [User Manual — Broker ACL and SDK Topic Allowlists](User-Manual.md#broker-acl-and-sdk-topic-allowlists).
+In `adaptive` mode (default), alarms without a media manifest trigger no CGI traffic, while media-bearing alarms query `get.event.alarm.action` to distinguish General (`filePushMethod = 0`) from AWS S3 (`filePushMethod = 1`). Setting `http_upload.mode` to `general` disables the embedded HTTP PUT listener and all `/message`, `/result`, and `/api/v1/*` topics; setting it to `aws_s3` skips CGI probing and issues `alarmUpload` directly. For broker-side device/SDK ACL rules and SDK-side topic allowlists, see [User Manual — Broker ACL and SDK Topic Allowlists](User-Manual.md#broker-acl-and-sdk-topic-allowlists).
 
 ### Media Wire Formats and Archive Layout
 
-- **Binary Chunked Format:** 4-byte unsigned length prefix (big- or little-endian) + NUL-terminated/bounded UTF-8 JSON header (`Content-Type`, `X-Event-ID`, `X-File-Name`, `X-File-MD5`, `Content-Range: start-end/total`) + raw payload bytes. Supports out-of-order, variable-size, and retransmitted chunks.
-- **Whole-File JSON Format:** UTF-8 JSON object with `event_id`, `filename`, and `base64`.
-- **Archive Path:** `<root_dir>/<device_id>/<YYYY>/<MM>/<DD>/<HH>/<snapshot|record>/<media_id>.<ext>` using the UTC receipt timestamp of the first chunk.
+- **Binary Chunked Format (General):** 4-byte unsigned length prefix (big- or little-endian) + NUL-terminated/bounded UTF-8 JSON header (`Content-Type`, `X-Event-ID`, `X-File-Name`, `X-File-MD5`, `Content-Range: start-end/total`) + raw payload bytes. Supports out-of-order, variable-size, and retransmitted chunks.
+- **Whole-File JSON Format (General):** UTF-8 JSON object with `event_id`, `filename`, and `base64`.
+- **HTTP PUT Upload Format (AWS S3):** Single-use CSPRNG 128-bit token endpoint `PUT /sc411-put/<token>` requiring `Content-Length > 0` (with optional `Expect: 100-continue`), streamed directly to `.incoming/put-<token>.part` and committed to the same SQLite index and archive layout upon completion.
+- **Archive Path:** `<root_dir>/<device_id>/<YYYY>/<MM>/<DD>/<HH>/<snapshot|record>/<media_id>.<ext>` using the UTC receipt timestamp.
 
 ### Demo HTTP API Summary (OpenAPI `1.3.0`)
 
@@ -104,7 +111,8 @@ See [openapi.json](../examples/openapi.json) and the [User Manual](User-Manual.m
 | **Media Write Queue (Bytes)** | `256 MiB` (`268,435,456` B) | Whichever limit (count or bytes) is reached first triggers drop |
 | **Concurrent Incomplete Assemblies** | `256` entries | Maximum simultaneous open `.incoming/*.part` files in SQLite `assemblies` |
 | **Overlap Comparison Block Size** | `64 KiB` (`65,536` B) | Streaming comparison buffer in both C++ and Python; contiguous ranges coalesced |
-| **Auto-Discovered Devices Cap** | `512` devices | Hard upper bound per instance (rated production load: `64ch`) |
+| **Auto-Discovered Devices Cap** | `512` devices | Hard upper bound per instance (rated capacity: `128ch` HTTP/HTTPS PUT; `64ch` MQTT media) |
+| **HTTP/HTTPS PUT Listener Bounds** | `32` workers; `256` queued sockets; `4,096` active tokens | Embedded `PutListener` thread pool, accept queue, and single-use token table |
 | **Alarm Replay Window (`get_alarm_feed`)** | `1,024` unique alarms | FIFO bounded window; expired cursors return `410 Gone` |
 | **Long-Poll Waiters (`/v1/alarms`)** | `8` concurrent waiters | Excess concurrent waiters receive `429 Too Many Requests` |
 | **Alarm Feed Query Bounds** | `limit`: `1..500`, `wait_ms`: `0..20,000` | Enforced by both SDK and Demo HTTP layers |

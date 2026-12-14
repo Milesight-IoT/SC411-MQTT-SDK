@@ -68,54 +68,50 @@ if(NOT EXISTS "${SC411_MQTT_SDK_SQLITE_ROOT}/sqlite3.h" OR
   message(FATAL_ERROR "SQLite amalgamation (sqlite3.h/sqlite3.c) not found under SC411_MQTT_SDK_SQLITE_ROOT")
 endif()
 
-file(GLOB _mosquitto_libs
-  "${SC411_MQTT_SDK_MOSQUITTO_ROOT}/lib/mosquitto.lib"
-  "${SC411_MQTT_SDK_MOSQUITTO_ROOT}/lib/libmosquitto.lib"
-  "${SC411_MQTT_SDK_MOSQUITTO_ROOT}/mosquitto.lib"
-  "${SC411_MQTT_SDK_MOSQUITTO_ROOT}/libmosquitto.lib")
-if(SC411_MQTT_SDK_MOSQUITTO_LIBRARY)
-  set(_mosquitto_libs "${SC411_MQTT_SDK_MOSQUITTO_LIBRARY}")
-endif()
-list(LENGTH _mosquitto_libs _mosquitto_count)
-if(_mosquitto_count EQUAL 0)
-  message(FATAL_ERROR "Mosquitto library not found under SC411_MQTT_SDK_MOSQUITTO_ROOT")
-endif()
-list(GET _mosquitto_libs 0 _mosquitto_lib)
-
-if(NOT SC411_MQTT_SDK_MOSQUITTO_COMMON_LIBRARY)
-  file(GLOB _mosquitto_common_libs
-    "${SC411_MQTT_SDK_MOSQUITTO_ROOT}/libcommon/mosquitto_common.lib"
-    "${SC411_MQTT_SDK_MOSQUITTO_ROOT}/lib/mosquitto_common.lib")
-  list(LENGTH _mosquitto_common_libs _mosquitto_common_count)
-  if(_mosquitto_common_count GREATER 0)
-    list(GET _mosquitto_common_libs 0 SC411_MQTT_SDK_MOSQUITTO_COMMON_LIBRARY)
+function(sc411_find_dep_library out_var root override label required)
+  if(override)
+    set(${out_var} "${override}" PARENT_SCOPE)
+    return()
   endif()
-endif()
+  set(_patterns)
+  foreach(_rel IN LISTS ARGN)
+    list(APPEND _patterns "${root}/${_rel}")
+  endforeach()
+  file(GLOB _matches ${_patterns})
+  list(LENGTH _matches _count)
+  if(_count GREATER 0)
+    list(GET _matches 0 _first)
+    set(${out_var} "${_first}" PARENT_SCOPE)
+  elseif(required)
+    message(FATAL_ERROR "${label} not found under ${root}")
+  endif()
+endfunction()
 
-file(GLOB _cjson_libs
-  "${SC411_MQTT_SDK_CJSON_ROOT}/cjson.lib"
-  "${SC411_MQTT_SDK_CJSON_ROOT}/libcjson.lib"
-  "${SC411_MQTT_SDK_CJSON_ROOT}/lib/cjson.lib"
-  "${SC411_MQTT_SDK_CJSON_ROOT}/lib/libcjson.lib")
-if(SC411_MQTT_SDK_CJSON_LIBRARY)
-  set(_cjson_libs "${SC411_MQTT_SDK_CJSON_LIBRARY}")
-endif()
-list(LENGTH _cjson_libs _cjson_count)
-if(_cjson_count EQUAL 0)
-  message(FATAL_ERROR "cJSON library not found under SC411_MQTT_SDK_CJSON_ROOT")
-endif()
-list(GET _cjson_libs 0 _cjson_lib)
+sc411_find_dep_library(_mosquitto_lib "${SC411_MQTT_SDK_MOSQUITTO_ROOT}"
+  "${SC411_MQTT_SDK_MOSQUITTO_LIBRARY}" "Mosquitto library" TRUE
+  lib/mosquitto.lib lib/libmosquitto.lib mosquitto.lib libmosquitto.lib
+  lib/libmosquitto.so lib64/libmosquitto.so lib/libmosquitto.dylib lib/libmosquitto.a lib64/libmosquitto.a)
 
-file(GLOB _openssl_crypto_libs
-  "${SC411_MQTT_SDK_OPENSSL_ROOT}/lib/libcrypto.lib"
-  "${SC411_MQTT_SDK_OPENSSL_ROOT}/lib64/libcrypto.lib"
-  "${SC411_MQTT_SDK_OPENSSL_ROOT}/lib/x64/Release/libcrypto.lib"
-  "${SC411_MQTT_SDK_OPENSSL_ROOT}/libcrypto.lib")
-list(LENGTH _openssl_crypto_libs _openssl_count)
-if(_openssl_count EQUAL 0)
-  message(FATAL_ERROR "OpenSSL Crypto import library not found under SC411_MQTT_SDK_OPENSSL_ROOT")
-endif()
-list(GET _openssl_crypto_libs 0 _openssl_crypto_lib)
+sc411_find_dep_library(SC411_MQTT_SDK_MOSQUITTO_COMMON_LIBRARY "${SC411_MQTT_SDK_MOSQUITTO_ROOT}"
+  "${SC411_MQTT_SDK_MOSQUITTO_COMMON_LIBRARY}" "Mosquitto common library" FALSE
+  libcommon/mosquitto_common.lib lib/mosquitto_common.lib
+  lib/libmosquitto_common.so lib64/libmosquitto_common.so lib/libmosquitto_common.dylib
+  lib/libmosquitto_common.a lib64/libmosquitto_common.a)
+
+sc411_find_dep_library(_cjson_lib "${SC411_MQTT_SDK_CJSON_ROOT}"
+  "${SC411_MQTT_SDK_CJSON_LIBRARY}" "cJSON library" TRUE
+  cjson.lib libcjson.lib lib/cjson.lib lib/libcjson.lib
+  lib/libcjson.so lib64/libcjson.so lib/libcjson.dylib lib/libcjson.a lib64/libcjson.a)
+
+sc411_find_dep_library(_openssl_crypto_lib "${SC411_MQTT_SDK_OPENSSL_ROOT}"
+  "" "OpenSSL Crypto library" TRUE
+  lib/libcrypto.lib lib64/libcrypto.lib lib/x64/Release/libcrypto.lib libcrypto.lib
+  lib/libcrypto.so lib64/libcrypto.so lib/libcrypto.dylib lib/libcrypto.a lib64/libcrypto.a)
+
+sc411_find_dep_library(_openssl_ssl_lib "${SC411_MQTT_SDK_OPENSSL_ROOT}"
+  "" "OpenSSL SSL library" TRUE
+  lib/libssl.lib lib64/libssl.lib lib/x64/Release/libssl.lib libssl.lib
+  lib/libssl.so lib64/libssl.so lib/libssl.dylib lib/libssl.a lib64/libssl.a)
 
 sc411_import_library(sc411_mosquitto "${_mosquitto_lib}")
 if(SC411_MQTT_SDK_MOSQUITTO_COMMON_LIBRARY)
@@ -123,12 +119,13 @@ if(SC411_MQTT_SDK_MOSQUITTO_COMMON_LIBRARY)
 endif()
 sc411_import_library(sc411_cjson "${_cjson_lib}")
 sc411_import_library(sc411_openssl_crypto "${_openssl_crypto_lib}")
+sc411_import_library(sc411_openssl_ssl "${_openssl_ssl_lib}")
 
 add_library(sc411_sqlite STATIC "${SC411_MQTT_SDK_SQLITE_ROOT}/sqlite3.c")
 target_include_directories(sc411_sqlite PUBLIC "${SC411_MQTT_SDK_SQLITE_ROOT}")
 set_target_properties(sc411_sqlite PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
-add_library(sc411_mqtt_sdk STATIC src/client.cpp src/storage.cpp)
+add_library(sc411_mqtt_sdk STATIC src/client.cpp src/put_listener.cpp src/storage.cpp)
 add_library(SC411MQTTSDK::sc411_mqtt_sdk ALIAS sc411_mqtt_sdk)
 
 target_compile_features(sc411_mqtt_sdk PUBLIC cxx_std_20)
@@ -143,8 +140,14 @@ target_include_directories(sc411_mqtt_sdk
     "${CMAKE_CURRENT_BINARY_DIR}/generated-cjson"
     "${SC411_MQTT_SDK_OPENSSL_INCLUDE_DIR}"
     "${SC411_MQTT_SDK_SQLITE_ROOT}")
+if(NOT WIN32)
+  find_package(Threads REQUIRED)
+endif()
 target_link_libraries(sc411_mqtt_sdk PRIVATE
-  sc411_mosquitto sc411_cjson sc411_sqlite sc411_openssl_crypto ws2_32)
+  sc411_mosquitto sc411_cjson sc411_sqlite sc411_openssl_ssl sc411_openssl_crypto
+  $<$<PLATFORM_ID:Windows>:ws2_32>
+  $<$<NOT:$<PLATFORM_ID:Windows>>:Threads::Threads>
+  $<$<NOT:$<PLATFORM_ID:Windows>>:${CMAKE_DL_LIBS}>)
 if(TARGET sc411_mosquitto_common)
   target_link_libraries(sc411_mqtt_sdk PRIVATE sc411_mosquitto_common)
 endif()
@@ -162,13 +165,13 @@ if(BUILD_TESTING AND SC411_MQTT_SDK_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOUR
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_native_smoke.py"
       --exe $<TARGET_FILE:sc411_mqtt_sdk_native_smoke>
       --mosquitto "${SC411_MQTT_SDK_NATIVE_SMOKE_MOSQUITTO}")
-    foreach(case IN ITEMS success protocol)
+    foreach(case IN ITEMS success protocol dual-push aws-s3 general)
       add_test(NAME sc411_cpp_${case}
         COMMAND ${Python3_EXECUTABLE} ${_sc411_smoke_args} --scenario ${case})
       set_tests_properties(sc411_cpp_${case} PROPERTIES TIMEOUT 25)
     endforeach()
     if(EXISTS "${SC411_MQTT_SDK_NATIVE_SMOKE_OPENSSL}")
-      foreach(case IN ITEMS success bad-ca bad-hostname)
+      foreach(case IN ITEMS success bad-ca bad-hostname https-s3)
         add_test(NAME sc411_cpp_tls_${case} COMMAND ${Python3_EXECUTABLE}
           ${_sc411_smoke_args} --openssl "${SC411_MQTT_SDK_NATIVE_SMOKE_OPENSSL}" --scenario ${case})
         set_tests_properties(sc411_cpp_tls_${case} PROPERTIES TIMEOUT 25)

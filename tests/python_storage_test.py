@@ -240,6 +240,188 @@ class PythonStorageTests(unittest.TestCase):
         finally:
             large_store.close()
 
+    def test_exact_duplicate_chunk_skips_redundant_db_update_and_preserves_conflict_check(self):
+        self.assertIsNone(self.store.ingest(
+            DEVICE, MediaKind.record, fragment(0, 3), FIRST_SEEN
+        ))
+        before_changes = self.store._db().total_changes
+        self.assertIsNone(self.store.ingest(
+            DEVICE, MediaKind.record, fragment(0, 3), FIRST_SEEN + 1
+        ))
+        self.assertIsNone(self.store.ingest(
+            DEVICE, MediaKind.record, fragment(1, 2), FIRST_SEEN + 2
+        ))
+        self.assertEqual(self.store._db().total_changes, before_changes)
+
+        bad = bytearray(fragment(0, 3))
+        bad[-2] ^= 1
+        with self.assertRaisesRegex(RuntimeError, "conflicting media range"):
+            self.store.ingest(DEVICE, MediaKind.record, bytes(bad), FIRST_SEEN + 3)
+
+        self.assertIsNone(self.store.ingest(
+            DEVICE, MediaKind.record, fragment(2, 4), FIRST_SEEN + 4
+        ))
+        ranges_row = self.store._db().execute(
+            "SELECT ranges FROM assemblies"
+        ).fetchone()[0]
+        self.assertEqual(ranges_row, "0-4")
+        media = self.store.ingest(
+            DEVICE, MediaKind.record, fragment(5, 5), FIRST_SEEN + 5
+        )
+        self.assertIsNotNone(media)
+        self.assertEqual((self.root / media.relative_path).read_bytes(), b"abcdef")
+
+    def test_ingest_file_quota_dedup_and_put_part_cleanup(self):
+        self.store.incoming_dir.mkdir(parents=True, exist_ok=True)
+        stale_put = self.store.incoming_dir / "put-aborted-token.part"
+        stale_put.write_bytes(b"partial")
+        cfg = self.store.config
+        self.store.close()
+        reopened = Storage(cfg)
+        try:
+            self.assertFalse(stale_put.exists())
+            part1 = reopened.incoming_dir / "put-snap1.part"
+            part1.write_bytes(b"IMG-1!")
+            first = reopened.ingest_file(
+                DEVICE, MediaKind.snapshot, "s3-ev-1", "snap_0.jpg",
+                part1, 6, FIRST_SEEN,
+            )
+            self.assertIsNotNone(first)
+            self.assertFalse(part1.exists())
+            self.assertTrue(reopened.has_media(DEVICE, MediaKind.snapshot, "s3-ev-1", "snap_0.jpg"))
+            self.assertEqual((self.root / first.relative_path).read_bytes(), b"IMG-1!")
+
+            # Duplicate event/file is ignored and temp file removed.
+            part_dup = reopened.incoming_dir / "put-snap1-dup.part"
+            part_dup.write_bytes(b"IMG-1!")
+            self.assertIsNone(reopened.ingest_file(
+                DEVICE, MediaKind.snapshot, "s3-ev-1", "snap_0.jpg",
+                part_dup, 6, FIRST_SEEN + 1,
+            ))
+            self.assertFalse(part_dup.exists())
+
+            # Second file triggers snapshot quota eviction (max_bytes=6).
+            part2 = reopened.incoming_dir / "put-snap2.part"
+            part2.write_bytes(b"IMG-2!")
+            second = reopened.ingest_file(
+                DEVICE, MediaKind.snapshot, "s3-ev-2", "snap_0.jpg",
+                part2, 6, FIRST_SEEN + 2,
+            )
+            self.assertIsNotNone(second)
+            self.assertIsNone(reopened.get(first.id))
+            self.assertIsNotNone(reopened.get(second.id))
+
+            # Path outside .incoming is rejected.
+            outside = self.root / "outside.part"
+            outside.write_bytes(b"BAD")
+            with self.assertRaisesRegex(RuntimeError, "invalid temporary media path"):
+                reopened.ingest_file(
+                    DEVICE, MediaKind.record, "s3-ev-bad", "bad.mp4",
+                    outside, 3, FIRST_SEEN + 3,
+                )
+        finally:
+            reopened.close()
+            self.store = Storage(cfg)
+
+    def test_created_dirs_bounded_put_cancel_and_demo_config_validation(self):
+        import socket
+        import sys
+        import time
+        from sc411_mqtt_sdk.put_listener import PutListener
+
+        # 1. Verify Storage._created_dirs stays bounded across >4096 distinct hours.
+        many_store = Storage(StorageConfig(
+            root_dir=self.root / "many-hours",
+            snapshot=MediaQuota(3650, 1024 * 1024),
+            record=MediaQuota(3650, 1024 * 1024),
+            max_media_bytes=1024,
+            assembly_timeout_ms=5000,
+        ))
+        try:
+            for hour_idx in range(4200):
+                part = many_store.incoming_dir / f"put-dir-{hour_idx}.part"
+                part.write_bytes(b"X")
+                many_store.ingest_file(
+                    DEVICE, MediaKind.snapshot, f"ev-{hour_idx}", "s.jpg",
+                    part, 1, FIRST_SEEN + hour_idx * 3_600_000,
+                )
+            self.assertLessEqual(len(many_store._created_dirs), 4096)
+
+            # 1b. Verify _sync_counters() rollback does not delete active put-*.part files.
+            inflight_part = many_store.incoming_dir / "put-inflight-active.part"
+            inflight_part.write_bytes(b"active-upload")
+            many_store._sync_counters()
+            self.assertTrue(inflight_part.exists())
+            inflight_part.unlink(missing_ok=True)
+
+            # 1c. Verify _unlink_pending suppresses OSError after DB commit.
+            Storage._unlink_pending([many_store.root])
+        finally:
+            many_store.close()
+
+        # 2. Verify PutListener cancelled active upload does not resurrect on failure.
+        listener = PutListener()
+        port = listener.start("127.0.0.1", 0)
+        try:
+            committed = []
+            self.assertTrue(listener.reserve(
+                "tok-cancel.jpg", self.store.incoming_dir, 1024, time.monotonic() + 30.0,
+                lambda p, s, d: committed.append((p, s, d)) or True,
+            ))
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+                sock.sendall(
+                    b"PUT /sc411-put/tok-cancel.jpg HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1\r\nContent-Length: 10\r\nExpect: 100-continue\r\n\r\n"
+                )
+                self.assertTrue(sock.recv(1024).startswith(b"HTTP/1.1 100"))
+                listener.cancel("tok-cancel.jpg")
+                sock.sendall(b"12345")
+                sock.shutdown(socket.SHUT_WR)
+                resp = sock.recv(1024)
+                self.assertIn(b"404", resp)
+            # Re-uploading after cancellation must still return 404.
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+                sock.sendall(
+                    b"PUT /sc411-put/tok-cancel.jpg HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1\r\nContent-Length: 4\r\nConnection: close\r\n\r\nTEST"
+                )
+                self.assertIn(b"404", sock.recv(1024))
+            self.assertEqual(committed, [])
+        finally:
+            listener.stop()
+
+        # 3. Verify _extract_alarm_media caps oversized snapshot arrays at 32.
+        from sc411_mqtt_sdk.client import _extract_alarm_media
+        huge_alarm = {
+            "event_id": "huge-1",
+            "snapshot": [{"index": i, "filename": f"s-{i}.jpg"} for i in range(60)],
+            "video_clip": {"index": 0, "filename": "clip.mp4"},
+        }
+        extracted = _extract_alarm_media(huge_alarm, "huge-1")
+        self.assertEqual(len([m for m in extracted if m[0] == MediaKind.snapshot]), 32)
+        self.assertEqual(len([m for m in extracted if m[0] == MediaKind.record]), 1)
+
+        # 4. Verify Python Demo make_config rejects bools and out-of-range http_upload values.
+        demo_dir = str(Path(__file__).resolve().parents[1] / "examples" / "python")
+        sys.path.insert(0, demo_dir)
+        try:
+            from sc411_demo.app import make_config
+            base = json.loads((Path(demo_dir) / "config.example.json").read_text(encoding="utf-8"))
+            for field, bad_val in (
+                ("port", True),
+                ("port", 70000),
+                ("advertise_port", -1),
+                ("request_ttl_ms", False),
+                ("cgi_timeout_ms", 999999),
+                ("tls_cert_file", 123),
+            ):
+                bad_cfg = json.loads(json.dumps(base))
+                bad_cfg["http_upload"][field] = bad_val
+                with self.assertRaises(ValueError):
+                    make_config(bad_cfg)
+        finally:
+            sys.path.remove(demo_dir)
+
 
 if __name__ == "__main__":
     unittest.main()

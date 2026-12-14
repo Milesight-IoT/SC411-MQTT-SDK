@@ -15,6 +15,12 @@ class MediaKind(Enum):
     record = 1
 
 
+class MediaPushMode(Enum):
+    adaptive = 0
+    general = 1
+    aws_s3 = 2
+
+
 class WakeState(Enum):
     accepted = 0
     broker_acknowledged = 1
@@ -70,6 +76,21 @@ class StorageConfig:
 
 
 @dataclass
+class HttpUploadConfig:
+    enabled: bool = True
+    mode: MediaPushMode = MediaPushMode.adaptive
+    bind_host: str = "0.0.0.0"
+    port: int = 0
+    advertise_host: str = ""
+    advertise_port: int = 0
+    advertise_scheme: str = "http"
+    request_ttl_ms: int = 300_000
+    cgi_timeout_ms: int = 2_500
+    tls_cert_file: str | Path = ""
+    tls_key_file: str | Path = ""
+
+
+@dataclass
 class Config:
     broker: BrokerConfig = field(default_factory=BrokerConfig)
     devices: list[DeviceConfig] = field(default_factory=list)
@@ -77,6 +98,7 @@ class Config:
     discovery_topic: str = ""
     discovery_wake_prefix: str = "SC411SensingCam"
     application_topic: str = ""
+    http_upload: HttpUploadConfig = field(default_factory=HttpUploadConfig)
 
 
 @dataclass(frozen=True)

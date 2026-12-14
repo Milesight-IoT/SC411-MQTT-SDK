@@ -12,6 +12,7 @@ namespace sc411 {
 
 enum class DeviceIdSource { serial_number, mac };
 enum class MediaKind { snapshot, record };
+enum class MediaPushMode { adaptive, general, aws_s3 };
 enum class WakeState { accepted, broker_acknowledged, failed, expired, delivery_unknown };
 enum class EventKind { connected, disconnected, status, alarm, wake, media_ready, error, device_discovered };
 
@@ -57,6 +58,20 @@ struct StorageConfig {
     std::int64_t assembly_timeout_ms = 0;
 };
 
+struct HttpUploadConfig {
+    bool enabled = true;
+    MediaPushMode mode = MediaPushMode::adaptive;
+    std::string bind_host = "0.0.0.0";
+    std::uint16_t port = 0;
+    std::string advertise_host;
+    std::uint16_t advertise_port = 0;
+    std::string advertise_scheme = "http";
+    std::int64_t request_ttl_ms = 300000;
+    std::int64_t cgi_timeout_ms = 2500;
+    std::filesystem::path tls_cert_file;
+    std::filesystem::path tls_key_file;
+};
+
 struct Config {
     BrokerConfig broker;
     std::vector<DeviceConfig> devices;
@@ -64,6 +79,7 @@ struct Config {
     std::string discovery_topic;
     std::string discovery_wake_prefix = "SC411SensingCam";
     std::string application_topic;
+    HttpUploadConfig http_upload;
 };
 
 struct Device {
@@ -137,6 +153,7 @@ public:
     void start();
     void stop();
     bool connected() const;
+    std::uint16_t http_upload_port() const;
     std::vector<Device> list_devices() const;
     WakeRequest wake(std::string_view device_id, std::string_view request_id,
                      std::int64_t expires_at_ms = 0);

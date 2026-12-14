@@ -1,6 +1,8 @@
 """Pure Python MQTT client for SC411 native topics."""
 from __future__ import annotations
 
+import concurrent.futures
+import ipaddress
 import json
 import re
 import secrets
@@ -21,12 +23,15 @@ from .models import (
     DeviceStatus,
     Event,
     EventKind,
+    HttpUploadConfig,
     MediaFilter,
     MediaKind,
+    MediaPushMode,
     MediaQuota,
     WakeRequest,
     WakeState,
 )
+from .put_listener import PutListener
 from .storage import Storage
 
 
@@ -97,6 +102,124 @@ def _reason_text(reason_code) -> str:
     return str(reason_code)
 
 
+def _valid_ipv4(value: str) -> bool:
+    if not value:
+        return False
+    try:
+        addr = ipaddress.IPv4Address(value)
+    except ValueError:
+        return False
+    return int(addr) != 0
+
+
+def _valid_advertise_host(host: str) -> bool:
+    if not host or len(host) > 253:
+        return False
+    if _valid_ipv4(host):
+        return True
+    if host.startswith(".") or host.endswith("."):
+        return False
+    for label in host.split("."):
+        if not label or len(label) > 63 or label.startswith("-") or label.endswith("-"):
+            return False
+        if not re.fullmatch(r"[A-Za-z0-9-]+", label):
+            return False
+    return True
+
+
+def _action_number(event_type: str) -> int:
+    mapping = {
+        "Motion Detection": 53,
+        "Scheduled Task": 55,
+        "Noise Detection": 54,
+        "Tamper Detection": 56,
+        "PIR Overtrigger Alert": 58,
+        "Data Usage Alert": 50,
+        "Low Power": 49,
+        "Low Battery Health": 49,
+        "Battery Malfunction": 49,
+        "No SD Card": 57,
+    }
+    if event_type in mapping:
+        return mapping[event_type]
+    if event_type.startswith("SD Card "):
+        return 57
+    return 0
+
+
+def _sanitize_token_extension(source_name: str, kind: MediaKind) -> str:
+    if "." in source_name:
+        ext = "." + source_name.rsplit(".", 1)[-1].lower()
+        if kind is MediaKind.snapshot and ext in {".jpg", ".jpeg", ".png"}:
+            return ext
+        if kind is MediaKind.record and ext in {".mp4", ".mkv", ".avi", ".ts", ".mov"}:
+            return ext
+    return ".jpg" if kind is MediaKind.snapshot else ".mp4"
+
+
+def _extract_camera_ip(status_json: str) -> str:
+    if not status_json:
+        return ""
+    try:
+        data = json.loads(status_json)
+    except (json.JSONDecodeError, ValueError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    wifi = data.get("wifiSta")
+    item = wifi.get("connectItem") if isinstance(wifi, dict) else None
+    if isinstance(item, dict):
+        connected = item.get("connected")
+        disconnected = connected is False or connected == 0
+        ip = item.get("ipAddress")
+        if not disconnected and isinstance(ip, str) and _valid_ipv4(ip):
+            return ip
+    cellular = data.get("cellularStatus")
+    if isinstance(cellular, dict):
+        ip = cellular.get("ipaddr")
+        if isinstance(ip, str) and _valid_ipv4(ip):
+            return ip
+    return ""
+
+
+_MAX_SNAPSHOTS_PER_ALARM = 32
+_MAX_UPLOAD_QUEUE = 1024
+_MAX_UPLOAD_TARGETS = 4096
+_UPLOAD_WORKERS = 16
+
+
+def _extract_alarm_media(value: dict, event_id: str) -> list[tuple[MediaKind, int, str]]:
+    items: list[tuple[MediaKind, int, str]] = []
+    snapshots = value.get("snapshot")
+    if isinstance(snapshots, list):
+        for pos, item in enumerate(snapshots[:_MAX_SNAPSHOTS_PER_ALARM]):
+            if isinstance(item, str) and item:
+                items.append((MediaKind.snapshot, pos, item))
+            elif isinstance(item, dict):
+                raw_idx = item.get("index")
+                name = item.get("filename") if isinstance(item.get("filename"), str) else item.get("file_name")
+                name = name if isinstance(name, str) else ""
+                has_idx = isinstance(raw_idx, int) and not isinstance(raw_idx, bool)
+                if not has_idx and not name:
+                    continue
+                idx = raw_idx if has_idx and raw_idx >= 0 else pos
+                if not name:
+                    name = f"{event_id}_{idx}.jpg"
+                items.append((MediaKind.snapshot, idx, name))
+    video = value.get("video_clip")
+    if isinstance(video, dict):
+        raw_idx = video.get("index")
+        name = video.get("filename") if isinstance(video.get("filename"), str) else video.get("file_name")
+        name = name if isinstance(name, str) else ""
+        has_idx = isinstance(raw_idx, int) and not isinstance(raw_idx, bool)
+        if has_idx or name:
+            idx = raw_idx if has_idx and raw_idx >= 0 else 0
+            if not name:
+                name = f"{event_id}_{idx}.mp4"
+            items.append((MediaKind.record, idx, name))
+    return items
+
+
 class Client:
     """Connect to a broker and receive SC411 status, alarms, and media."""
 
@@ -113,9 +236,37 @@ class Client:
             if config.discovery_wake_prefix:
                 _validate_publish_topic(config.discovery_wake_prefix + "/wake/001122AABBCC")
 
+        if config.http_upload.enabled:
+            scheme = config.http_upload.advertise_scheme.lower()
+            if scheme not in {"http", "https"}:
+                raise ValueError("HTTP upload advertise_scheme must be http or https")
+            if (
+                isinstance(config.http_upload.request_ttl_ms, bool)
+                or config.http_upload.request_ttl_ms <= 0
+                or isinstance(config.http_upload.cgi_timeout_ms, bool)
+                or config.http_upload.cgi_timeout_ms <= 0
+            ):
+                raise ValueError("HTTP upload timeouts must be positive")
+            if config.http_upload.bind_host and config.http_upload.bind_host != "0.0.0.0":
+                if not _valid_ipv4(config.http_upload.bind_host):
+                    raise ValueError("Invalid HTTP upload bind_host IPv4 address")
+            if config.http_upload.advertise_host and not _valid_advertise_host(config.http_upload.advertise_host):
+                raise ValueError("Invalid HTTP upload advertise_host")
+            has_cert = bool(config.http_upload.tls_cert_file)
+            has_key = bool(config.http_upload.tls_key_file)
+            if has_cert != has_key:
+                raise ValueError("Both tls_cert_file and tls_key_file are required for HTTPS upload TLS")
+            if has_cert and scheme != "https":
+                raise ValueError("tls_cert_file and tls_key_file require advertise_scheme='https'")
+            if scheme == "https" and not has_cert and not config.http_upload.advertise_host:
+                raise ValueError(
+                    "advertise_scheme='https' without TLS certificate requires explicit advertise_host"
+                )
+
         self._routes: dict[str, tuple[str, list[int]]] = {}
         self._devices: list[Device] = []
         self._wake_topics: dict[str, str] = {}
+        self._device_alarm_prefixes: dict[str, str] = {}
         ids: set[str] = set()
         macs: set[str] = set()
         serials: set[str] = set()
@@ -136,9 +287,14 @@ class Client:
             self._add_route(camera.alarm_prefix + "/status", "status")
             self._add_route(camera.alarm_prefix + "/snapshot", "snapshot")
             self._add_route(camera.alarm_prefix + "/record", "record")
+            if self._http_upload_active():
+                self._add_route(camera.alarm_prefix + "/result", "upload_result")
+                if config.http_upload.mode == MediaPushMode.adaptive:
+                    self._add_route(camera.alarm_prefix + "/api/v1/downlink", "cgi_downlink")
             wake_topic = camera.wake_prefix + "/wake/" + mac
             _validate_publish_topic(wake_topic)
             self._wake_topics[device_id] = wake_topic
+            self._device_alarm_prefixes[device_id] = camera.alarm_prefix
             self._devices.append(Device(device_id, camera.serial_number, mac))
 
         self._application_request = ""
@@ -181,6 +337,23 @@ class Client:
         self._events: deque[Event] = deque()
         self._dropped_events = False
         self._event_changed = threading.Condition(self._lock)
+        self._put_listener = PutListener()
+        self._upload_executor: concurrent.futures.ThreadPoolExecutor | None = None
+        self._upload_pending = 0
+        self._upload_dropped = 0
+        self._pending_cgi: dict[str, tuple[str, threading.Event, list[str]]] = {}
+        self._cgi_inflight: dict[tuple[str, int], tuple[threading.Event, list[str]]] = {}
+        self._cgi_timeout_until: dict[str, float] = {}
+        self._upload_targets: dict[tuple[str, str, MediaKind, int], list[object]] = {}
+
+    def _http_upload_active(self) -> bool:
+        return (
+            self._config.http_upload.enabled
+            and self._config.http_upload.mode != MediaPushMode.general
+        )
+
+    def http_upload_port(self) -> int:
+        return self._put_listener.port
 
     def _add_route(self, topic: str, kind: str) -> None:
         _validate_publish_topic(topic)
@@ -206,8 +379,20 @@ class Client:
 
             storage = Storage(self._config.storage)
             client = None
+            upload_executor = None
             try:
                 storage.maintain(_now_ms())
+                if self._http_upload_active():
+                    self._put_listener.start(
+                        self._config.http_upload.bind_host,
+                        self._config.http_upload.port,
+                        self._config.http_upload.tls_cert_file,
+                        self._config.http_upload.tls_key_file,
+                    )
+                    upload_executor = concurrent.futures.ThreadPoolExecutor(
+                        max_workers=_UPLOAD_WORKERS,
+                        thread_name_prefix="sc411-upload-ctrl",
+                    )
                 client = mqtt.Client(
                     callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
                     client_id=self._config.broker.client_id,
@@ -242,6 +427,13 @@ class Client:
                 )
                 with self._lock:
                     self._mqtt = client
+                    self._upload_executor = upload_executor
+                    self._upload_pending = 0
+                    self._upload_dropped = 0
+                    self._pending_cgi.clear()
+                    self._cgi_inflight.clear()
+                    self._cgi_timeout_until.clear()
+                    self._upload_targets.clear()
                     with self._storage_lock:
                         self._storage = storage
                     client.loop_start()
@@ -251,8 +443,17 @@ class Client:
                 if client is not None:
                     client.disconnect()
                     client.loop_stop()
+                if upload_executor is not None:
+                    upload_executor.shutdown(wait=True)
+                self._put_listener.stop()
                 with self._lock:
                     self._mqtt = None
+                    self._upload_executor = None
+                    self._pending_cgi.clear()
+                    self._cgi_inflight.clear()
+                    self._cgi_timeout_until.clear()
+                    self._upload_targets.clear()
+                    self._upload_pending = 0
                     self._media_queue.clear()
                     self._media_bytes = 0
                 with self._storage_lock:
@@ -270,12 +471,21 @@ class Client:
                     return
                 self._stopping = True
                 self._ready = False
+                for _, event, _ in self._pending_cgi.values():
+                    event.set()
+                for event, _ in self._cgi_inflight.values():
+                    event.set()
+                upload_executor = self._upload_executor
+                self._upload_executor = None
                 self._event_changed.notify_all()
 
             try:
                 client.disconnect()
                 client.loop_stop()
             finally:
+                if upload_executor is not None:
+                    upload_executor.shutdown(wait=True)
+                self._put_listener.stop()
                 with self._media_changed:
                     self._writer_stopping = True
                     self._media_changed.notify()
@@ -286,6 +496,11 @@ class Client:
                     self._pending_subscriptions.clear()
                     self._publishing.clear()
                     self._application_pending.clear()
+                    self._pending_cgi.clear()
+                    self._cgi_inflight.clear()
+                    self._cgi_timeout_until.clear()
+                    self._upload_targets.clear()
+                    self._upload_pending = 0
                     self._event_changed.notify_all()
                 with self._storage_lock:
                     self._storage.close()
@@ -547,6 +762,10 @@ class Client:
             was_ready = self._ready
             self._ready = False
             self._pending_subscriptions.clear()
+            for _, event, _ in self._pending_cgi.values():
+                event.set()
+            for event, _ in self._cgi_inflight.values():
+                event.set()
             for mid, (request_id, _) in list(self._publishing.items()):
                 self._update_wake(
                     request_id,
@@ -582,6 +801,7 @@ class Client:
                 self._update_wake(request_id, WakeState.broker_acknowledged, "")
 
     def _on_message(self, client, userdata, message) -> None:
+        upload_task = None
         with self._lock:
             topic = message.topic
             payload = bytes(message.payload)
@@ -602,9 +822,15 @@ class Client:
                         value = json.loads(payload)
                     except (json.JSONDecodeError, UnicodeDecodeError):
                         value = None
+                alarm_prefix = ""
                 if route is not None:
                     kind, indexes = route
+                    if kind == "cgi_downlink":
+                        if self._http_upload_active() and self._config.http_upload.mode == MediaPushMode.adaptive:
+                            self._on_cgi_downlink(topic, value)
+                        return
                     device = self._identify(indexes, value)
+                    alarm_prefix = self._device_alarm_prefixes.get(device.id, "")
                 else:
                     if not self._config.discovery_topic or topic in {
                         self._application_result,
@@ -614,8 +840,22 @@ class Client:
                         return
                     if not mqtt.topic_matches_sub(self._config.discovery_topic, topic):
                         return
+                    if topic.endswith("/api/v1/downlink"):
+                        if self._http_upload_active() and self._config.http_upload.mode == MediaPushMode.adaptive:
+                            self._on_cgi_downlink(topic, value)
+                        return
+                    if topic.endswith("/api/v1/uplink"):
+                        return
                     suffix = topic.rsplit("/", 1)[-1]
-                    if suffix in {"result", "message"}:
+                    if suffix == "message":
+                        return
+                    if suffix == "result":
+                        if "/" not in topic or not self._http_upload_active():
+                            return
+                        root = topic.rsplit("/", 1)[0]
+                        idx = self._discovered_routes.get(root)
+                        if idx is not None:
+                            self._on_upload_result(self._devices[idx], value)
                         return
                     kind = {
                         "status": "status",
@@ -628,8 +868,12 @@ class Client:
                     device = self._discovered_device(kind, root, value, received_at)
                     if device is None:
                         return
+                    alarm_prefix = root
 
                 device_id = device.id
+                if kind == "upload_result":
+                    self._on_upload_result(device, value)
+                    return
                 if kind in {"snapshot", "record"}:
                     if len(self._media_queue) >= 4096 or self._media_bytes + len(payload) > (256 << 20):
                         self._media_dropped += 1
@@ -659,10 +903,11 @@ class Client:
                 if not isinstance(event_id, str) or not event_id:
                     raise RuntimeError("SC411 alarm has no event_id")
                 self._touch_device(device, received_at)
+                event_type = value.get("event_type") if isinstance(value.get("event_type"), str) else ""
                 alarm = Alarm(
                     device.id,
                     event_id,
-                    value.get("event_type") if isinstance(value.get("event_type"), str) else "",
+                    event_type,
                     received_at,
                     payload.decode("utf-8"),
                 )
@@ -676,8 +921,40 @@ class Client:
                     if len(self._alarm_feed) > _ALARM_FEED_SIZE:
                         self._alarm_feed.popleft()
                     self._emit(Event(EventKind.alarm, device.id, alarm.event_id))
+                if self._http_upload_active() and alarm_prefix and self._upload_executor is not None:
+                    media_items = _extract_alarm_media(value, event_id)
+                    if media_items:
+                        if self._upload_pending >= _MAX_UPLOAD_QUEUE:
+                            self._upload_dropped += 1
+                            if self._upload_dropped == 1:
+                                self._emit(Event(
+                                    EventKind.error, device.id, event_id,
+                                    "HTTP upload queue full; alarm upload dropped",
+                                ))
+                        else:
+                            self._upload_pending += 1
+                            raw_mac = value.get("mac_address") if isinstance(value.get("mac_address"), str) else ""
+                            if not raw_mac and isinstance(value.get("mac"), str):
+                                raw_mac = value["mac"]
+                            upload_task = (
+                                self._upload_executor,
+                                device.id,
+                                device.mac,
+                                raw_mac,
+                                alarm_prefix,
+                                event_id,
+                                event_type,
+                                media_items,
+                            )
             except Exception as error:
                 self._emit(Event(EventKind.error, device_id, detail=str(error)))
+        if upload_task is not None:
+            executor = upload_task[0]
+            try:
+                executor.submit(self._process_upload_task, *upload_task[1:])
+            except RuntimeError:
+                with self._lock:
+                    self._upload_pending = max(0, self._upload_pending - 1)
 
     def _identity(self, value, status: bool) -> tuple[str, str]:
         if not isinstance(value, dict):
@@ -761,6 +1038,7 @@ class Client:
 
         device = Device(mac, serial, mac, received_at)
         self._discovered_routes[root] = len(self._devices)
+        self._device_alarm_prefixes[mac] = root
         if self._config.discovery_wake_prefix:
             topic = self._config.discovery_wake_prefix + "/wake/" + mac
             _validate_publish_topic(topic)
@@ -768,6 +1046,361 @@ class Client:
         self._devices.append(device)
         self._emit(Event(EventKind.device_discovered, mac))
         return device
+
+    def _resolve_advertise_host(self, device_id: str) -> str:
+        if self._config.http_upload.advertise_host:
+            return self._config.http_upload.advertise_host
+        if self._config.http_upload.bind_host and self._config.http_upload.bind_host != "0.0.0.0":
+            return self._config.http_upload.bind_host
+        with self._lock:
+            status = self._statuses.get(device_id)
+        if status is not None:
+            camera_ip = _extract_camera_ip(status.json)
+            if camera_ip:
+                probed = PutListener.probe_local_ipv4(camera_ip, 80)
+                if probed:
+                    return probed
+        return PutListener.probe_local_ipv4(self._config.broker.host, self._config.broker.port)
+
+    def _on_cgi_downlink(self, topic: str, value) -> None:
+        if not isinstance(value, dict):
+            return
+        msg_id = value.get("msgId")
+        if not isinstance(msg_id, str) or not msg_id:
+            return
+        entry = self._pending_cgi.get(msg_id)
+        if entry is None or entry[0] != topic:
+            return
+        _, event, holder = entry
+        if event.is_set():
+            return
+        holder.append(json.dumps(value, separators=(",", ":")))
+        event.set()
+
+    def _on_upload_result(self, device: Device, value) -> None:
+        if not self._http_upload_active() or not isinstance(value, dict):
+            return
+        if value.get("type") != "alarmUploadResult":
+            return
+        event_id = value.get("event_id")
+        if not isinstance(event_id, str) or not event_id:
+            return
+        raw_mac = value.get("mac_address")
+        if isinstance(raw_mac, str) and raw_mac and _normalize_mac(raw_mac) != device.mac:
+            return
+
+        now = time.monotonic()
+
+        def handle_item(item, kind: MediaKind) -> None:
+            if not isinstance(item, dict):
+                return
+            idx = item.get("index")
+            if isinstance(idx, bool) or not isinstance(idx, int) or idx < 0:
+                return
+            filename = item.get("filename") if isinstance(item.get("filename"), str) else ""
+            result = item.get("result") if isinstance(item.get("result"), str) else ""
+            reason = item.get("reason") if isinstance(item.get("reason"), str) else ""
+            key = (device.id, event_id, kind, idx)
+            target = self._upload_targets.get(key)
+            if target is None or target[1] <= now or (filename and target[0] != filename):
+                return
+            ok = result == "success"
+            if not ok and not target[3]:
+                token = str(target[2])
+                self._upload_targets.pop(key, None)
+                self._put_listener.cancel(token)
+            if not ok:
+                detail = f"SC411 S3 upload failed ({kind.name}[{idx}]): {reason or result}"
+                self._emit(Event(EventKind.error, device.id, event_id, detail))
+
+        snapshots = value.get("snapshot")
+        if isinstance(snapshots, list):
+            for item in snapshots:
+                handle_item(item, MediaKind.snapshot)
+        video = value.get("video_clip")
+        if isinstance(video, dict):
+            handle_item(video, MediaKind.record)
+
+    def _filter_needed_media(
+        self,
+        device_id: str,
+        event_id: str,
+        items: list[tuple[MediaKind, int, str]],
+    ) -> list[tuple[MediaKind, int, str]]:
+        candidates = []
+        with self._storage_lock:
+            if self._storage is None:
+                return []
+            for kind, idx, source_name in items:
+                if not self._storage.has_media(device_id, kind, event_id, source_name):
+                    candidates.append((kind, idx, source_name))
+        if not candidates:
+            return []
+        now = time.monotonic()
+        needed = []
+        with self._lock:
+            expired = [k for k, v in self._upload_targets.items() if v[1] <= now]
+            for k in expired:
+                self._upload_targets.pop(k, None)
+            for kind, idx, source_name in candidates:
+                if (device_id, event_id, kind, idx) not in self._upload_targets:
+                    needed.append((kind, idx, source_name))
+        return needed
+
+    def _probe_adaptive_upload_enabled(
+        self,
+        device_id: str,
+        device_mac: str,
+        raw_mac: str,
+        alarm_prefix: str,
+        event_type: str,
+    ) -> bool:
+        event_num = _action_number(event_type)
+        if event_num == 0:
+            return False
+        expected_downlink = alarm_prefix + "/api/v1/downlink"
+        inflight_key = (device_id, event_num)
+        is_initiator = False
+        msg_id = ""
+        mqtt_client = None
+        with self._lock:
+            if self._stopping or not self._ready or self._mqtt is None:
+                return False
+            inflight = self._cgi_inflight.get(inflight_key)
+            if inflight is not None:
+                wait_event, holder = inflight
+            else:
+                if self._cgi_timeout_until.get(device_id, 0.0) > time.monotonic():
+                    return False
+                msg_id = "sc411-" + secrets.token_hex(12)
+                wait_event = threading.Event()
+                holder = []
+                self._pending_cgi[msg_id] = (expected_downlink, wait_event, holder)
+                self._cgi_inflight[inflight_key] = (wait_event, holder)
+                mqtt_client = self._mqtt
+                is_initiator = True
+
+        try:
+            if is_initiator and mqtt_client is not None:
+                request_payload = json.dumps(
+                    {
+                        "msgId": msg_id,
+                        "mac": raw_mac or device_mac,
+                        "method": "POST",
+                        "uri": "/cgi-bin/operator/operator.cgi?action=get.event.alarm.action&format=json",
+                        "data": {"eventType": event_num},
+                    },
+                    separators=(",", ":"),
+                )
+                info = mqtt_client.publish(alarm_prefix + "/api/v1/uplink", request_payload, qos=1, retain=False)
+                if info.rc != mqtt.MQTT_ERR_SUCCESS:
+                    wait_event.set()
+                    return False
+            wait_event.wait(self._config.http_upload.cgi_timeout_ms / 1000.0)
+        finally:
+            if is_initiator:
+                wait_event.set()
+                with self._lock:
+                    self._pending_cgi.pop(msg_id, None)
+                    if self._cgi_inflight.get(inflight_key) == (wait_event, holder):
+                        self._cgi_inflight.pop(inflight_key, None)
+                    if holder:
+                        self._cgi_timeout_until.pop(device_id, None)
+                    elif not self._stopping and self._ready:
+                        now_mono = time.monotonic()
+                        expired_cd = [
+                            dev for dev, ts in self._cgi_timeout_until.items() if ts <= now_mono
+                        ]
+                        for dev in expired_cd:
+                            self._cgi_timeout_until.pop(dev, None)
+                        self._cgi_timeout_until[device_id] = now_mono + 5.0
+        if not holder or self._stopping or not self._ready:
+            return False
+        try:
+            reply = json.loads(holder[0])
+        except (json.JSONDecodeError, ValueError):
+            return False
+        if not isinstance(reply, dict):
+            return False
+        reply_data = reply.get("data")
+        push = reply_data.get("pushAction") if isinstance(reply_data, dict) else None
+        return (
+            reply.get("status") == 200
+            and _normalize_mac(reply.get("mac", "")) == device_mac
+            and isinstance(reply_data, dict)
+            and reply_data.get("eventType") == event_num
+            and isinstance(push, dict)
+            and push.get("filePushMethod") == 1
+            and push.get("enable") == 1
+        )
+
+    def _cancel_reserved_targets(self, reserved: list[tuple[tuple[str, str, MediaKind, int], str]]) -> None:
+        for _, token in reserved:
+            self._put_listener.cancel(token)
+        with self._lock:
+            for key, _ in reserved:
+                target = self._upload_targets.get(key)
+                if target is not None and not target[3]:
+                    self._upload_targets.pop(key, None)
+
+    def _reserve_and_publish_upload(
+        self,
+        device_id: str,
+        device_mac: str,
+        raw_mac: str,
+        alarm_prefix: str,
+        event_id: str,
+        event_type: str,
+        needed: list[tuple[MediaKind, int, str]],
+    ) -> None:
+        host = self._resolve_advertise_host(device_id)
+        port = self._config.http_upload.advertise_port or self._put_listener.port
+        if not host or port == 0:
+            with self._lock:
+                self._emit(Event(EventKind.error, device_id, event_id,
+                                 "HTTP upload advertise address is unavailable"))
+            return
+
+        with self._storage_lock:
+            if self._storage is None:
+                return
+            incoming = self._storage.incoming_dir
+
+        expires = time.monotonic() + self._config.http_upload.request_ttl_ms / 1000.0
+        scheme = self._config.http_upload.advertise_scheme.lower()
+        message: dict[str, object] = {
+            "type": "alarmUpload",
+            "event_id": event_id,
+            "event_type": event_type,
+            "mac_address": raw_mac or device_mac,
+        }
+        snapshots_out = []
+        reserved: list[tuple[tuple[str, str, MediaKind, int], str]] = []
+
+        try:
+            for kind, idx, source_name in needed:
+                token = secrets.token_hex(16) + _sanitize_token_extension(source_name, kind)
+                url = f"{scheme}://{host}:{port}/sc411-put/{token}"
+                key = (device_id, event_id, kind, idx)
+
+                def make_commit(c_kind=kind, c_name=source_name, c_key=key):
+                    def commit(part_path, size_bytes: int, digest_hex: str) -> bool:
+                        try:
+                            with self._storage_lock:
+                                if self._storage is None:
+                                    return False
+                                saved = self._storage.ingest_file(
+                                    device_id, c_kind, event_id, c_name,
+                                    part_path, size_bytes, _now_ms(), digest_hex,
+                                )
+                            with self._lock:
+                                target = self._upload_targets.get(c_key)
+                                if target is not None:
+                                    target[3] = True
+                                if saved is not None:
+                                    self._emit(Event(
+                                        EventKind.media_ready, saved.device_id,
+                                        saved.id, saved.kind.name,
+                                    ))
+                            return True
+                        except Exception as error:
+                            with self._lock:
+                                self._emit(Event(EventKind.error, device_id, event_id, str(error)))
+                            return False
+                    return commit
+
+                if not self._put_listener.reserve(
+                    token, incoming, self._config.storage.max_media_bytes, expires, make_commit(),
+                ):
+                    continue
+                abort_all = False
+                duplicate_key = False
+                with self._lock:
+                    if self._stopping:
+                        abort_all = True
+                    else:
+                        now_check = time.monotonic()
+                        expired_targets = [
+                            k for k, v in self._upload_targets.items() if v[1] <= now_check
+                        ]
+                        for k in expired_targets:
+                            self._upload_targets.pop(k, None)
+                        if len(self._upload_targets) >= _MAX_UPLOAD_TARGETS:
+                            abort_all = True
+                            self._emit(Event(
+                                EventKind.error, device_id, event_id,
+                                "HTTP upload target limit reached; alarm upload skipped",
+                            ))
+                        elif key in self._upload_targets:
+                            duplicate_key = True
+                        else:
+                            self._upload_targets[key] = [url, expires, token, False]
+                if abort_all:
+                    self._put_listener.cancel(token)
+                    self._cancel_reserved_targets(reserved)
+                    return
+                if duplicate_key:
+                    self._put_listener.cancel(token)
+                    continue
+                reserved.append((key, token))
+                entry = {"index": idx, "method": "PUT", "filename": url}
+                if kind is MediaKind.record:
+                    message["video_clip"] = entry
+                else:
+                    snapshots_out.append(entry)
+
+            if not reserved:
+                return
+            if snapshots_out:
+                message["snapshot"] = snapshots_out
+
+            with self._lock:
+                mqtt_client = None if (self._stopping or not self._ready) else self._mqtt
+            if mqtt_client is None:
+                self._cancel_reserved_targets(reserved)
+                return
+
+            payload = json.dumps(message, separators=(",", ":"))
+            info = mqtt_client.publish(alarm_prefix + "/message", payload, qos=1, retain=False)
+            if info.rc != mqtt.MQTT_ERR_SUCCESS:
+                self._cancel_reserved_targets(reserved)
+                with self._lock:
+                    self._emit(Event(EventKind.error, device_id, event_id, mqtt.error_string(info.rc)))
+        except Exception:
+            self._cancel_reserved_targets(reserved)
+            raise
+
+    def _process_upload_task(
+        self,
+        device_id: str,
+        device_mac: str,
+        raw_mac: str,
+        alarm_prefix: str,
+        event_id: str,
+        event_type: str,
+        items: list[tuple[MediaKind, int, str]],
+    ) -> None:
+        try:
+            if not self._filter_needed_media(device_id, event_id, items):
+                return
+            if (
+                self._config.http_upload.mode == MediaPushMode.adaptive
+                and not self._probe_adaptive_upload_enabled(
+                    device_id, device_mac, raw_mac, alarm_prefix, event_type,
+                )
+            ):
+                return
+            needed = self._filter_needed_media(device_id, event_id, items)
+            if needed:
+                self._reserve_and_publish_upload(
+                    device_id, device_mac, raw_mac, alarm_prefix, event_id, event_type, needed,
+                )
+        except Exception as error:
+            with self._lock:
+                self._emit(Event(EventKind.error, device_id, event_id, str(error)))
+        finally:
+            with self._lock:
+                self._upload_pending = max(0, self._upload_pending - 1)
 
     def _touch_device(self, device: Device, timestamp: int) -> None:
         index = next(index for index, current in enumerate(self._devices) if current.id == device.id)

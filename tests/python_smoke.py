@@ -65,6 +65,25 @@ def assert_invalid_configuration(root):
     finally:
         client.stop()
 
+    bad = make_config(root / "invalid-upload-1")
+    bad.http_upload.tls_cert_file = "only-cert.pem"
+    expect_error(lambda: sdk.Client(bad))
+
+    bad = make_config(root / "invalid-upload-2")
+    bad.http_upload.advertise_scheme = "http"
+    bad.http_upload.tls_cert_file = "cert.pem"
+    bad.http_upload.tls_key_file = "key.pem"
+    expect_error(lambda: sdk.Client(bad))
+
+    bad = make_config(root / "invalid-upload-3")
+    bad.http_upload.advertise_scheme = "https"
+    bad.http_upload.advertise_host = ""
+    expect_error(lambda: sdk.Client(bad))
+
+    bad = make_config(root / "invalid-upload-4")
+    bad.http_upload.advertise_host = "127.0.0.1/evil"
+    expect_error(lambda: sdk.Client(bad))
+
 
 def assert_tls_rejected(config):
     client = sdk.Client(config)
@@ -167,9 +186,24 @@ def main():
         print("Python TLS bad-hostname smoke passed")
         return
 
+    if scenario == "general":
+        config.http_upload.mode = sdk.MediaPushMode.general
+    elif scenario == "aws-s3":
+        config.http_upload.mode = sdk.MediaPushMode.aws_s3
+    elif scenario == "https-s3":
+        config.http_upload.mode = sdk.MediaPushMode.aws_s3
+        config.http_upload.advertise_scheme = "https"
+        config.http_upload.advertise_host = "127.0.0.1"
+        config.http_upload.tls_cert_file = Path(os.environ["SC411_TEST_UPLOAD_CERT"])
+        config.http_upload.tls_key_file = Path(os.environ["SC411_TEST_UPLOAD_KEY"])
+
     assert_invalid_configuration(root)
-    protocol_errors = [] if scenario == "protocol" else None
+    protocol_errors = [] if scenario in ("protocol", "dual-push") else None
     with sdk.Client(config) as client:
+        if scenario == "general":
+            assert client.http_upload_port() == 0
+        else:
+            assert client.http_upload_port() > 0
         wait(client, client.connected)
         devices = client.list_devices()
         assert [d.id for d in devices] == ["SC411-SN-001", "AABBCCDDEE02"]
@@ -184,6 +218,26 @@ def main():
             duplicate = client.wake(device_id, device_id)
             assert duplicate.state == sdk.WakeState.broker_acknowledged
         expect_error(lambda: client.wake("AABBCCDDEE02", "SC411-SN-001"))
+        if scenario in ("dual-push", "aws-s3", "https-s3"):
+            expected_cam1 = 5 if scenario == "dual-push" else 2
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                for event in client.poll_events(100):
+                    if event.kind == sdk.EventKind.error:
+                        if protocol_errors is None:
+                            raise AssertionError(event.detail)
+                        protocol_errors.append(event.detail)
+                if (len(client.list_media(make_media_filter(device_id="SC411-SN-001"))) == expected_cam1 and
+                        len(client.list_media(make_media_filter(device_id="AABBCCDDEE02"))) == 1):
+                    break
+            else:
+                raise AssertionError(f"{scenario} media did not complete in time")
+            if scenario == "dual-push":
+                assert any("curl res: 7" in err for err in protocol_errors), protocol_errors
+            for item in client.list_media():
+                assert (root / item.relative_path).is_file() and item.size_bytes > 0
+            print(f"Python {scenario} smoke passed")
+            return
         if scenario == "burst":
             assert_burst(client)
             client.stop()

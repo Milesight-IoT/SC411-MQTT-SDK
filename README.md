@@ -44,10 +44,10 @@ The [**Milesight SC411**](https://www.milesight.com/security/product/ai-pid) is 
 
 | Area | Capability |
 | --- | --- |
-| **Dual Native SDKs** | Independent C++20 (`libmosquitto`, SQLite, OpenSSL) and Python 3.10+ (`paho-mqtt`, stdlib `sqlite3`) implementations sharing identical protocol and storage semantics. |
+| **Dual Native SDKs** | Independent C++20 (`libmosquitto`, SQLite, OpenSSL) and Python 3.10+ (`paho-mqtt`, stdlib `sqlite3`) implementations sharing identical protocol, HTTP upload listener, and storage semantics. |
 | **Wake, Status & Alarms** | QoS 1 wake publishing with broker `PUBACK` tracking, live device online/status state, and incremental or long-polling alarm consumption. |
-| **Chunked Media Assembly** | Reassembles multi-part snapshots and video clips with MD5 verification into `<root>/<SN-or-MAC>/<YYYY>/<MM>/<DD>/<HH>/<kind>/<id>.<ext>` (UTC), backed by per-root SQLite indexing and independent snapshot/record quotas. |
-| **Security & Topic Governance** | TLS CA and hostname verification, strict storage path/extension containment, bounded in-memory queues, and documented broker ACL & SDK topic allowlists. |
+| **Adaptive General & AWS S3 Media Ingestion** | Automatically adapts per camera between General MQTT chunk/base64 push (`filePushMethod=0`) and AWS S3 presigned HTTP `PUT` upload (`filePushMethod=1`, `get.event.alarm.action` + `alarmUpload` + `alarmUploadResult`), backed by an embedded HTTP `PUT` listener, MD5 deduplication, per-root SQLite indexing, and independent snapshot/record quotas under `<root>/<SN-or-MAC>/<YYYY>/<MM>/<DD>/<HH>/<kind>/<id>.<ext>`. |
+| **Security & Topic Governance** | TLS CA and hostname verification, single-use random `PUT` tokens, strict storage path/extension containment, bounded in-memory queues, and documented broker ACL & SDK topic allowlists. |
 | **Reference Demos & REST API** | Ready-to-run Windows x64 C++ (desktop GUI + headless) and Python services exposing the same local REST API (`OpenAPI 1.3.0`) and application MQTT bridge. |
 
 ## Architecture

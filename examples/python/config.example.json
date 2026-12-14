@@ -24,6 +24,19 @@
     "assembly_timeout_ms": 30000,
     "min_free_bytes": 1073741824
   },
+  "http_upload": {
+    "enabled": true,
+    "mode": "adaptive",
+    "bind_host": "0.0.0.0",
+    "port": 0,
+    "advertise_host": "",
+    "advertise_port": 0,
+    "advertise_scheme": "http",
+    "request_ttl_ms": 300000,
+    "cgi_timeout_ms": 2500,
+    "tls_cert_file": "",
+    "tls_key_file": ""
+  },
   "http": {
     "port": 8090,
     "token": "replace-this-with-a-random-token"

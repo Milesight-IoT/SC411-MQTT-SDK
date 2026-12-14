@@ -1,18 +1,23 @@
 #include "sc411_mqtt_sdk/client.h"
+#include "put_listener.h"
 #include "storage.h"
 
 #include <cJSON.h>
 #include <mosquitto.h>
+#include <openssl/rand.h>
 
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <iomanip>
 #include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <set>
@@ -87,7 +92,161 @@ std::string_view field(const cJSON* json, const char* name) {
     return cJSON_IsString(value) && value->valuestring ? value->valuestring : "";
 }
 
-enum class Message { alarm, status, snapshot, record };
+std::string lowercase_ascii(std::string_view value) {
+    std::string out(value);
+    for (char& ch : out) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return out;
+}
+
+std::optional<long long> json_int(const cJSON* json, const char* name) {
+    const auto* value = cJSON_GetObjectItemCaseSensitive(json, name);
+    if (!cJSON_IsNumber(value) || std::floor(value->valuedouble) != value->valuedouble) {
+        return std::nullopt;
+    }
+    return static_cast<long long>(value->valuedouble);
+}
+
+bool valid_ipv4(std::string_view ip) {
+    return detail::PutListener::is_valid_ipv4(ip);
+}
+
+bool valid_advertise_host(std::string_view host) {
+    if (host.empty() || host.size() > 253) return false;
+    if (valid_ipv4(host)) return true;
+    if (host.front() == '.' || host.back() == '.') return false;
+    std::size_t pos = 0;
+    while (pos < host.size()) {
+        const auto dot = host.find('.', pos);
+        const auto label = host.substr(pos, dot == std::string_view::npos ? dot : dot - pos);
+        if (label.empty() || label.size() > 63 || label.front() == '-' || label.back() == '-') {
+            return false;
+        }
+        for (unsigned char ch : label) {
+            const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                            (ch >= '0' && ch <= '9') || ch == '-';
+            if (!ok) return false;
+        }
+        if (dot == std::string_view::npos) break;
+        pos = dot + 1;
+    }
+    return true;
+}
+
+int action_number(std::string_view type) {
+    if (type == "Motion Detection") return 53;
+    if (type == "Scheduled Task") return 55;
+    if (type == "Noise Detection") return 54;
+    if (type == "Tamper Detection") return 56;
+    if (type == "PIR Overtrigger Alert") return 58;
+    if (type == "Data Usage Alert") return 50;
+    if (type == "Low Power" || type == "Low Battery Health" || type == "Battery Malfunction") return 49;
+    if (type == "No SD Card" || type.starts_with("SD Card ")) return 57;
+    return 0;
+}
+
+std::string sanitize_token_extension(std::string_view source_name, MediaKind kind) {
+    const auto dot = source_name.rfind('.');
+    if (dot != std::string_view::npos) {
+        const auto ext = lowercase_ascii(source_name.substr(dot));
+        if (kind == MediaKind::snapshot && (ext == ".jpg" || ext == ".jpeg" || ext == ".png")) return ext;
+        if (kind == MediaKind::record &&
+            (ext == ".mp4" || ext == ".mkv" || ext == ".avi" || ext == ".ts" || ext == ".mov")) {
+            return ext;
+        }
+    }
+    return kind == MediaKind::snapshot ? ".jpg" : ".mp4";
+}
+
+std::string random_hex_token(std::size_t byte_count) {
+    std::vector<unsigned char> bytes(byte_count);
+    if (RAND_bytes(bytes.data(), static_cast<int>(bytes.size())) != 1) {
+        throw std::runtime_error("Could not generate random upload token");
+    }
+    static constexpr char hex[] = "0123456789abcdef";
+    std::string token;
+    token.reserve(byte_count * 2);
+    for (unsigned char b : bytes) {
+        token.push_back(hex[b >> 4]);
+        token.push_back(hex[b & 0x0f]);
+    }
+    return token;
+}
+
+std::string extract_camera_ip(std::string_view status_json) {
+    if (status_json.empty()) return {};
+    std::unique_ptr<cJSON, decltype(&cJSON_Delete)> root(
+        cJSON_ParseWithLength(status_json.data(), status_json.size()), cJSON_Delete);
+    if (!cJSON_IsObject(root.get())) return {};
+    const auto* wifi = cJSON_GetObjectItemCaseSensitive(root.get(), "wifiSta");
+    const auto* item = cJSON_IsObject(wifi) ? cJSON_GetObjectItemCaseSensitive(wifi, "connectItem") : nullptr;
+    if (cJSON_IsObject(item)) {
+        const auto* connected = cJSON_GetObjectItemCaseSensitive(item, "connected");
+        const bool disconnected = (cJSON_IsBool(connected) && cJSON_IsFalse(connected)) ||
+                                  (cJSON_IsNumber(connected) && connected->valuedouble == 0);
+        const auto ip = field(item, "ipAddress");
+        if (!disconnected && valid_ipv4(ip)) return std::string(ip);
+    }
+    const auto* cellular = cJSON_GetObjectItemCaseSensitive(root.get(), "cellularStatus");
+    if (cJSON_IsObject(cellular)) {
+        const auto ip = field(cellular, "ipaddr");
+        if (valid_ipv4(ip)) return std::string(ip);
+    }
+    return {};
+}
+
+struct AlarmMediaItem {
+    MediaKind kind;
+    int index = 0;
+    std::string source_name;
+};
+
+std::string resolve_item_filename(const cJSON* item) {
+    auto name = field(item, "filename");
+    if (name.empty()) name = field(item, "file_name");
+    return std::string(name);
+}
+
+std::vector<AlarmMediaItem> extract_alarm_media(const cJSON* json, std::string_view event_id) {
+    constexpr std::size_t kMaxSnapshotsPerAlarm = 32;
+    std::vector<AlarmMediaItem> items;
+    if (!cJSON_IsObject(json)) return items;
+    const auto* snapshots = cJSON_GetObjectItemCaseSensitive(json, "snapshot");
+    if (cJSON_IsArray(snapshots)) {
+        int pos = 0;
+        for (const cJSON* item = snapshots->child; item != nullptr; item = item->next, ++pos) {
+            if (items.size() >= kMaxSnapshotsPerAlarm) break;
+            if (cJSON_IsString(item) && item->valuestring && *item->valuestring) {
+                items.push_back({MediaKind::snapshot, pos, item->valuestring});
+            } else if (cJSON_IsObject(item)) {
+                const auto idx = json_int(item, "index");
+                auto name = resolve_item_filename(item);
+                if (!idx && name.empty()) continue;
+                const int resolved_index = idx && *idx >= 0 ? static_cast<int>(*idx) : pos;
+                if (name.empty()) {
+                    name = std::string(event_id) + "_" + std::to_string(resolved_index) + ".jpg";
+                }
+                items.push_back({MediaKind::snapshot, resolved_index, std::move(name)});
+            }
+        }
+    }
+    const auto* video = cJSON_GetObjectItemCaseSensitive(json, "video_clip");
+    if (cJSON_IsObject(video)) {
+        const auto idx = json_int(video, "index");
+        auto name = resolve_item_filename(video);
+        if (idx || !name.empty()) {
+            const int resolved_index = idx && *idx >= 0 ? static_cast<int>(*idx) : 0;
+            if (name.empty()) {
+                name = std::string(event_id) + "_" + std::to_string(resolved_index) + ".mp4";
+            }
+            items.push_back({MediaKind::record, resolved_index, std::move(name)});
+        }
+    }
+    return items;
+}
+
+enum class Message { alarm, status, snapshot, record, upload_result, cgi_downlink };
 
 std::string_view state_name(WakeState state) {
     switch (state) {
@@ -114,6 +273,51 @@ struct MosquittoRuntime {
 
 class Client::Impl {
 public:
+    static constexpr std::size_t kUploadWorkers = 16;
+    static constexpr std::size_t kMaxUploadQueue = 1024;
+    static constexpr std::size_t kMaxUploadTargets = 4096;
+
+    struct PendingWake {
+        std::string id;
+        std::int64_t deadline;
+    };
+
+    struct OutboundPublish {
+        std::string request_id;
+        std::string device_id;
+        std::string topic;
+        std::string payload;
+        std::int64_t expires_at_ms = 0;
+        bool is_wake = false;
+        std::function<void()> on_failure;
+    };
+
+    struct PendingCgi {
+        std::string expected_topic;
+        bool completed = false;
+        bool finished = false;
+        std::string response;
+    };
+
+    using UploadKey = std::tuple<std::string, std::string, MediaKind, int>;
+
+    struct UploadTarget {
+        std::string url;
+        detail::PutListener::Clock::time_point expires;
+        std::string token;
+        bool committed = false;
+    };
+
+    struct UploadTask {
+        std::string device_id;
+        std::string device_mac;
+        std::string raw_mac;
+        std::string alarm_prefix;
+        std::string event_id;
+        std::string event_type;
+        std::vector<AlarmMediaItem> items;
+    };
+
     explicit Impl(Config input) : config(std::move(input)) {
         static const MosquittoRuntime runtime;
         if (config.broker.host.empty() || config.broker.client_id.empty() ||
@@ -127,6 +331,37 @@ public:
             }
             if (!config.discovery_wake_prefix.empty()) {
                 validate_topic(config.discovery_wake_prefix + "/wake/001122AABBCC");
+            }
+        }
+        if (config.http_upload.enabled) {
+            config.http_upload.advertise_scheme = lowercase_ascii(config.http_upload.advertise_scheme);
+            if (config.http_upload.advertise_scheme != "http" &&
+                config.http_upload.advertise_scheme != "https") {
+                throw std::invalid_argument("HTTP upload advertise_scheme must be http or https");
+            }
+            if (config.http_upload.request_ttl_ms <= 0 || config.http_upload.cgi_timeout_ms <= 0) {
+                throw std::invalid_argument("HTTP upload timeouts must be positive");
+            }
+            if (!config.http_upload.bind_host.empty() &&
+                config.http_upload.bind_host != "0.0.0.0" &&
+                !valid_ipv4(config.http_upload.bind_host)) {
+                throw std::invalid_argument("Invalid HTTP upload bind_host IPv4 address");
+            }
+            if (!config.http_upload.advertise_host.empty() &&
+                !valid_advertise_host(config.http_upload.advertise_host)) {
+                throw std::invalid_argument("Invalid HTTP upload advertise_host");
+            }
+            if (config.http_upload.tls_cert_file.empty() != config.http_upload.tls_key_file.empty()) {
+                throw std::invalid_argument("Both tls_cert_file and tls_key_file are required for HTTPS upload TLS");
+            }
+            if (!config.http_upload.tls_cert_file.empty() && config.http_upload.advertise_scheme != "https") {
+                throw std::invalid_argument("tls_cert_file and tls_key_file require advertise_scheme='https'");
+            }
+            if (config.http_upload.advertise_scheme == "https" &&
+                config.http_upload.tls_cert_file.empty() &&
+                config.http_upload.advertise_host.empty()) {
+                throw std::invalid_argument(
+                    "advertise_scheme='https' without TLS certificate requires explicit advertise_host");
             }
         }
         std::set<std::string> ids;
@@ -146,9 +381,16 @@ public:
             add_route(camera.alarm_prefix + "/status", Message::status);
             add_route(camera.alarm_prefix + "/snapshot", Message::snapshot);
             add_route(camera.alarm_prefix + "/record", Message::record);
+            if (http_upload_active()) {
+                add_route(camera.alarm_prefix + "/result", Message::upload_result);
+                if (config.http_upload.mode == MediaPushMode::adaptive) {
+                    add_route(camera.alarm_prefix + "/api/v1/downlink", Message::cgi_downlink);
+                }
+            }
             const auto wake_topic = camera.wake_prefix + "/wake/" + mac;
             validate_topic(wake_topic);
             wake_topics.emplace(id, wake_topic);
+            device_alarm_prefixes.emplace(id, camera.alarm_prefix);
             devices.push_back({std::move(id), camera.serial_number, mac});
         }
         if (!config.application_topic.empty()) {
@@ -171,56 +413,84 @@ public:
         it->second.devices.push_back(devices.size());
     }
 
+    bool http_upload_active() const {
+        return config.http_upload.enabled && config.http_upload.mode != MediaPushMode::general;
+    }
+
     void start() {
         std::lock_guard lifecycle(lifecycle_mutex);
         std::unique_lock lock(mutex);
         if (mqtt) return;
         auto disk = std::make_unique<detail::Storage>(config.storage);
         disk->maintain(now_ms());
-        std::unique_ptr<mosquitto, decltype(&mosquitto_destroy)> transport(
-            mosquitto_new(config.broker.client_id.c_str(), true, this), mosquitto_destroy);
-        if (!transport) throw std::runtime_error("Could not create MQTT client");
-        if (!config.broker.username.empty()) {
-            check_mqtt(mosquitto_username_pw_set(transport.get(), config.broker.username.c_str(),
-                                                 config.broker.password.c_str()));
+        if (http_upload_active()) {
+            put_listener.start(config.http_upload.bind_host, config.http_upload.port,
+                               config.http_upload.tls_cert_file, config.http_upload.tls_key_file);
         }
-        if (!config.broker.ca_file.empty()) {
-            const auto ca = config.broker.ca_file.string();
-            check_mqtt(mosquitto_tls_set(transport.get(), ca.c_str(), nullptr, nullptr, nullptr, nullptr));
-        }
-        mosquitto_connect_callback_set(transport.get(), [](mosquitto*, void* self, int rc) {
-            static_cast<Impl*>(self)->on_connect(rc);
-        });
-        mosquitto_subscribe_callback_set(transport.get(), [](mosquitto*, void* self,
-                int mid, int count, const int* granted) {
-            static_cast<Impl*>(self)->on_subscription(mid, count, granted);
-        });
-        mosquitto_publish_callback_set(transport.get(), [](mosquitto*, void* self, int mid) {
-            static_cast<Impl*>(self)->on_publish(mid);
-        });
-        mosquitto_message_callback_set(transport.get(), [](mosquitto*, void* self,
-                const mosquitto_message* message) {
-            static_cast<Impl*>(self)->on_message(*message);
-        });
-        check_mqtt(mosquitto_connect(transport.get(), config.broker.host.c_str(),
-                                     config.broker.port, 30));
-        {
-            std::lock_guard disk_lock(storage_mutex);
-            storage = std::move(disk);
-        }
-        mqtt = std::move(transport);
-        events.clear();
-        outbound_publishes.clear();
-        disconnect_requested = false;
-        queue_stats = {};
-        writer_stopping = false;
         try {
+            std::unique_ptr<mosquitto, decltype(&mosquitto_destroy)> transport(
+                mosquitto_new(config.broker.client_id.c_str(), true, this), mosquitto_destroy);
+            if (!transport) throw std::runtime_error("Could not create MQTT client");
+            if (!config.broker.username.empty()) {
+                check_mqtt(mosquitto_username_pw_set(transport.get(), config.broker.username.c_str(),
+                                                     config.broker.password.c_str()));
+            }
+            if (!config.broker.ca_file.empty()) {
+                const auto ca = config.broker.ca_file.string();
+                check_mqtt(mosquitto_tls_set(transport.get(), ca.c_str(), nullptr, nullptr, nullptr, nullptr));
+            }
+            mosquitto_connect_callback_set(transport.get(), [](mosquitto*, void* self, int rc) {
+                static_cast<Impl*>(self)->on_connect(rc);
+            });
+            mosquitto_subscribe_callback_set(transport.get(), [](mosquitto*, void* self,
+                    int mid, int count, const int* granted) {
+                static_cast<Impl*>(self)->on_subscription(mid, count, granted);
+            });
+            mosquitto_publish_callback_set(transport.get(), [](mosquitto*, void* self, int mid) {
+                static_cast<Impl*>(self)->on_publish(mid);
+            });
+            mosquitto_message_callback_set(transport.get(), [](mosquitto*, void* self,
+                    const mosquitto_message* message) {
+                static_cast<Impl*>(self)->on_message(*message);
+            });
+            check_mqtt(mosquitto_connect(transport.get(), config.broker.host.c_str(),
+                                         config.broker.port, 30));
+            {
+                std::lock_guard disk_lock(storage_mutex);
+                storage = std::move(disk);
+            }
+            mqtt = std::move(transport);
+            events.clear();
+            outbound_publishes.clear();
+            pending_cgi.clear();
+            cgi_inflight.clear();
+            cgi_timeout_until.clear();
+            upload_targets.clear();
+            upload_queue.clear();
+            upload_queue_dropped = 0;
+            disconnect_requested = false;
+            queue_stats = {};
+            writer_stopping = false;
+            upload_stopping = false;
             writer = std::thread([this] { write_media(); });
+            if (http_upload_active()) {
+                for (std::size_t i = 0; i < kUploadWorkers; ++i) {
+                    upload_workers.emplace_back([this] { run_uploads(); });
+                }
+            }
             worker = std::jthread([this](std::stop_token stop) { run(stop); });
         } catch (...) {
+            upload_stopping = true;
+            upload_cv.notify_all();
+            cgi_cv.notify_all();
             writer_stopping = true;
             media_changed.notify_one();
             lock.unlock();
+            for (auto& t : upload_workers) {
+                if (t.joinable()) t.join();
+            }
+            upload_workers.clear();
+            put_listener.stop();
             if (writer.joinable()) writer.join();
             lock.lock();
             mqtt.reset();
@@ -236,9 +506,17 @@ public:
             std::lock_guard lock(mutex);
             if (!mqtt) return;
             disconnect_requested = true;
+            upload_stopping = true;
             worker.request_stop();
         }
+        cgi_cv.notify_all();
+        upload_cv.notify_all();
         worker.join();
+        for (auto& t : upload_workers) {
+            if (t.joinable()) t.join();
+        }
+        upload_workers.clear();
+        put_listener.stop();
         {
             std::lock_guard lock(mutex);
             writer_stopping = true;
@@ -247,6 +525,11 @@ public:
         writer.join();
         std::lock_guard lock(mutex);
         mqtt.reset();
+        pending_cgi.clear();
+        cgi_inflight.clear();
+        cgi_timeout_until.clear();
+        upload_targets.clear();
+        upload_queue.clear();
         std::lock_guard disk_lock(storage_mutex);
         storage.reset();
         changed.notify_all();
@@ -262,7 +545,8 @@ public:
                 if (outbound_publishes.empty()) return;
                 batch.swap(outbound_publishes);
             }
-            for (const auto& item : batch) {
+            std::vector<std::function<void()>> failure_cleanups;
+            for (auto& item : batch) {
                 int mid = 0;
                 const int rc = mosquitto_publish(
                     mqtt.get(), item.is_wake ? &mid : nullptr, item.topic.c_str(),
@@ -276,8 +560,10 @@ public:
                     }
                 } else if (rc != MOSQ_ERR_SUCCESS) {
                     emit({EventKind::error, item.device_id, item.request_id, mosquitto_strerror(rc)});
+                    if (item.on_failure) failure_cleanups.push_back(std::move(item.on_failure));
                 }
             }
+            for (auto& cleanup : failure_cleanups) cleanup();
         };
         while (!stop.stop_requested()) {
             {
@@ -324,20 +610,27 @@ public:
             mosquitto_disconnect(mqtt.get());
             mosquitto_loop(mqtt.get(), 10, 1);
         }
-        std::lock_guard lock(mutex);
-        ready = false;
-        pending_subscriptions.clear();
-        for (const auto& item : outbound_publishes) {
-            if (item.is_wake) {
-                update_wake(item.request_id, WakeState::delivery_unknown, "MQTT connection ended before PUBACK");
+        std::vector<std::function<void()>> failure_cleanups;
+        {
+            std::lock_guard lock(mutex);
+            ready = false;
+            pending_subscriptions.clear();
+            for (auto& item : outbound_publishes) {
+                if (item.is_wake) {
+                    update_wake(item.request_id, WakeState::delivery_unknown, "MQTT connection ended before PUBACK");
+                } else if (item.on_failure) {
+                    failure_cleanups.push_back(std::move(item.on_failure));
+                }
             }
+            outbound_publishes.clear();
+            for (const auto& [mid, item] : publishing) {
+                update_wake(item.id, WakeState::delivery_unknown, "MQTT connection ended before PUBACK");
+            }
+            publishing.clear();
+            emit({EventKind::disconnected, {}, {}, std::move(disconnect_reason)});
+            cgi_cv.notify_all();
         }
-        outbound_publishes.clear();
-        for (const auto& [mid, item] : publishing) {
-            update_wake(item.id, WakeState::delivery_unknown, "MQTT connection ended before PUBACK");
-        }
-        publishing.clear();
-        emit({EventKind::disconnected, {}, {}, std::move(disconnect_reason)});
+        for (auto& cleanup : failure_cleanups) cleanup();
     }
 
     void write_media() {
@@ -484,12 +777,377 @@ public:
             throw std::runtime_error("Discovered device limit reached");
         }
         discovered_routes.emplace(root, devices.size());
+        device_alarm_prefixes.emplace(normalized, std::string(root));
         if (!config.discovery_wake_prefix.empty()) {
             wake_topics.emplace(normalized, config.discovery_wake_prefix + "/wake/" + normalized);
         }
         devices.push_back({normalized, std::string(serial), normalized, received_at});
         emit({EventKind::device_discovered, normalized, {}, {}});
         return &devices.back();
+    }
+
+    std::string resolve_advertise_host(const std::string& device_id) {
+        if (!config.http_upload.advertise_host.empty()) {
+            return config.http_upload.advertise_host;
+        }
+        if (!config.http_upload.bind_host.empty() && config.http_upload.bind_host != "0.0.0.0") {
+            return config.http_upload.bind_host;
+        }
+        std::string status_json;
+        {
+            std::lock_guard lock(mutex);
+            if (const auto it = statuses.find(device_id); it != statuses.end()) {
+                status_json = it->second.json;
+            }
+        }
+        if (const auto camera_ip = extract_camera_ip(status_json); !camera_ip.empty()) {
+            if (const auto probed = detail::PutListener::probe_local_ipv4(camera_ip, 80); !probed.empty()) {
+                return probed;
+            }
+        }
+        return detail::PutListener::probe_local_ipv4(config.broker.host, config.broker.port);
+    }
+
+    void on_cgi_downlink(std::string_view topic, const cJSON* json) {
+        if (!cJSON_IsObject(json)) return;
+        const auto msg_id = field(json, "msgId");
+        if (msg_id.empty()) return;
+        const auto it = pending_cgi.find(msg_id);
+        if (it == pending_cgi.end() || it->second->expected_topic != topic || it->second->completed) return;
+        std::unique_ptr<char, decltype(&cJSON_free)> printed(cJSON_PrintUnformatted(json), cJSON_free);
+        if (printed) it->second->response = printed.get();
+        it->second->completed = true;
+        cgi_cv.notify_all();
+    }
+
+    void on_upload_result(const Device& device, const cJSON* json) {
+        if (!http_upload_active() || !cJSON_IsObject(json)) return;
+        if (field(json, "type") != "alarmUploadResult") return;
+        const auto event_id = field(json, "event_id");
+        if (event_id.empty()) return;
+        const auto raw_mac = field(json, "mac_address");
+        if (!raw_mac.empty() && normalize_mac(raw_mac) != device.mac) return;
+
+        const auto handle_item = [&](const cJSON* item, MediaKind kind) {
+            if (!cJSON_IsObject(item)) return;
+            const auto idx = json_int(item, "index");
+            if (!idx || *idx < 0) return;
+            const auto filename = field(item, "filename");
+            const auto result = field(item, "result");
+            const auto reason = field(item, "reason");
+            const UploadKey key{device.id, std::string(event_id), kind, static_cast<int>(*idx)};
+            std::string cancel_token;
+            const auto now = steady_clock::now();
+            const auto it = upload_targets.find(key);
+            if (it == upload_targets.end() || it->second.expires <= now ||
+                (!filename.empty() && it->second.url != filename)) {
+                return;
+            }
+            const bool ok = result == "success";
+            if (!ok && !it->second.committed) {
+                cancel_token = std::move(it->second.token);
+                upload_targets.erase(it);
+            }
+            if (!cancel_token.empty()) put_listener.cancel(cancel_token);
+            if (!ok) {
+                const std::string kind_str = kind == MediaKind::snapshot ? "snapshot" : "record";
+                std::string detail = "SC411 S3 upload failed (" + kind_str + "[" +
+                                     std::to_string(*idx) + "]): ";
+                detail += reason.empty() ? std::string(result) : std::string(reason);
+                emit({EventKind::error, device.id, std::string(event_id), std::move(detail)});
+            }
+        };
+
+        const auto* snapshots = cJSON_GetObjectItemCaseSensitive(json, "snapshot");
+        if (cJSON_IsArray(snapshots)) {
+            for (const cJSON* item = snapshots->child; item != nullptr; item = item->next) {
+                handle_item(item, MediaKind::snapshot);
+            }
+        }
+        const auto* video = cJSON_GetObjectItemCaseSensitive(json, "video_clip");
+        if (cJSON_IsObject(video)) handle_item(video, MediaKind::record);
+    }
+
+    void run_uploads() {
+        for (;;) {
+            UploadTask task;
+            {
+                std::unique_lock lock(mutex);
+                upload_cv.wait(lock, [this] { return upload_stopping || !upload_queue.empty(); });
+                if (upload_stopping && upload_queue.empty()) return;
+                task = std::move(upload_queue.front());
+                upload_queue.pop_front();
+            }
+            try {
+                process_upload_task(task);
+            } catch (const std::exception& error) {
+                std::lock_guard lock(mutex);
+                emit({EventKind::error, task.device_id, task.event_id, error.what()});
+            }
+        }
+    }
+
+    std::vector<AlarmMediaItem> filter_needed_media(const UploadTask& task) {
+        std::vector<AlarmMediaItem> candidates;
+        {
+            std::lock_guard disk_lock(storage_mutex);
+            if (!storage) return candidates;
+            for (const auto& item : task.items) {
+                if (!storage->has_media(task.device_id, item.kind, task.event_id, item.source_name)) {
+                    candidates.push_back(item);
+                }
+            }
+        }
+        if (candidates.empty()) return candidates;
+        const auto now = steady_clock::now();
+        std::vector<AlarmMediaItem> needed;
+        std::lock_guard lock(mutex);
+        std::erase_if(upload_targets, [now](const auto& entry) { return entry.second.expires <= now; });
+        for (const auto& item : candidates) {
+            const UploadKey key{task.device_id, task.event_id, item.kind, item.index};
+            if (!upload_targets.contains(key)) needed.push_back(item);
+        }
+        return needed;
+    }
+
+    bool probe_adaptive_upload_enabled(const UploadTask& task) {
+        const int event_num = action_number(task.event_type);
+        if (event_num == 0) return false;
+
+        const auto expected_downlink = task.alarm_prefix + "/api/v1/downlink";
+        const auto inflight_key = std::make_pair(task.device_id, event_num);
+        std::shared_ptr<PendingCgi> cgi_state;
+        std::string msg_id;
+        bool is_initiator = false;
+        std::string cgi_response;
+        {
+            std::unique_lock lock(mutex);
+            if (upload_stopping || disconnect_requested || !ready || !mqtt) return false;
+            const auto now = steady_clock::now();
+            if (const auto inflight = cgi_inflight.find(inflight_key); inflight != cgi_inflight.end()) {
+                cgi_state = inflight->second;
+            } else {
+                if (const auto cd = cgi_timeout_until.find(task.device_id);
+                    cd != cgi_timeout_until.end() && cd->second > now) {
+                    return false;
+                }
+                msg_id = "sc411-" + random_hex_token(12);
+                cgi_state = std::make_shared<PendingCgi>();
+                cgi_state->expected_topic = expected_downlink;
+
+                std::unique_ptr<cJSON, decltype(&cJSON_Delete)> req(cJSON_CreateObject(), cJSON_Delete);
+                cJSON_AddStringToObject(req.get(), "msgId", msg_id.c_str());
+                const std::string& req_mac = task.raw_mac.empty() ? task.device_mac : task.raw_mac;
+                cJSON_AddStringToObject(req.get(), "mac", req_mac.c_str());
+                cJSON_AddStringToObject(req.get(), "method", "POST");
+                cJSON_AddStringToObject(req.get(), "uri",
+                    "/cgi-bin/operator/operator.cgi?action=get.event.alarm.action&format=json");
+                auto* data = cJSON_AddObjectToObject(req.get(), "data");
+                cJSON_AddNumberToObject(data, "eventType", event_num);
+                std::unique_ptr<char, decltype(&cJSON_free)> req_str(
+                    cJSON_PrintUnformatted(req.get()), cJSON_free);
+                if (!req_str) return false;
+
+                pending_cgi.emplace(msg_id, cgi_state);
+                cgi_inflight.emplace(inflight_key, cgi_state);
+                outbound_publishes.push_back({{}, task.device_id, task.alarm_prefix + "/api/v1/uplink",
+                                              req_str.get(), 0, false, {}});
+                is_initiator = true;
+            }
+            cgi_cv.wait_for(lock, milliseconds(config.http_upload.cgi_timeout_ms), [&] {
+                return cgi_state->completed || cgi_state->finished ||
+                       upload_stopping || disconnect_requested || !ready;
+            });
+            if (is_initiator) {
+                cgi_state->finished = true;
+                pending_cgi.erase(msg_id);
+                if (const auto it = cgi_inflight.find(inflight_key);
+                    it != cgi_inflight.end() && it->second == cgi_state) {
+                    cgi_inflight.erase(it);
+                }
+                if (cgi_state->completed) {
+                    cgi_timeout_until.erase(task.device_id);
+                } else if (!upload_stopping && !disconnect_requested && ready) {
+                    const auto expiry = steady_clock::now();
+                    std::erase_if(cgi_timeout_until,
+                                  [expiry](const auto& entry) { return entry.second <= expiry; });
+                    cgi_timeout_until.insert_or_assign(task.device_id, expiry + seconds(5));
+                }
+                cgi_cv.notify_all();
+            }
+            if (!cgi_state->completed || upload_stopping || disconnect_requested || !ready) return false;
+            cgi_response = cgi_state->response;
+        }
+
+        std::unique_ptr<cJSON, decltype(&cJSON_Delete)> reply(
+            cJSON_ParseWithLength(cgi_response.data(), cgi_response.size()), cJSON_Delete);
+        if (!cJSON_IsObject(reply.get())) return false;
+        const auto status = json_int(reply.get(), "status");
+        const auto reply_mac = normalize_mac(field(reply.get(), "mac"));
+        const auto* reply_data = cJSON_GetObjectItemCaseSensitive(reply.get(), "data");
+        const auto reply_event = json_int(reply_data, "eventType");
+        const auto* push = cJSON_IsObject(reply_data)
+                               ? cJSON_GetObjectItemCaseSensitive(reply_data, "pushAction")
+                               : nullptr;
+        const auto push_method = json_int(push, "filePushMethod");
+        const auto push_enable = json_int(push, "enable");
+        return status && *status == 200 && reply_mac == task.device_mac &&
+               reply_event && *reply_event == event_num &&
+               push_method && *push_method == 1 && push_enable && *push_enable == 1;
+    }
+
+    void cancel_reserved_targets(const std::vector<std::pair<UploadKey, std::string>>& items) {
+        for (const auto& [key, token] : items) {
+            put_listener.cancel(token);
+        }
+        std::lock_guard lock(mutex);
+        for (const auto& [key, token] : items) {
+            (void)token;
+            if (const auto it = upload_targets.find(key); it != upload_targets.end() && !it->second.committed) {
+                upload_targets.erase(it);
+            }
+        }
+    }
+
+    void reserve_and_publish_upload(const UploadTask& task, const std::vector<AlarmMediaItem>& needed) {
+        const auto host = resolve_advertise_host(task.device_id);
+        const std::uint16_t port = config.http_upload.advertise_port != 0
+                                       ? config.http_upload.advertise_port
+                                       : put_listener.port();
+        if (host.empty() || port == 0) {
+            std::lock_guard lock(mutex);
+            emit({EventKind::error, task.device_id, task.event_id,
+                  "HTTP upload advertise address is unavailable"});
+            return;
+        }
+
+        std::filesystem::path incoming;
+        {
+            std::lock_guard disk_lock(storage_mutex);
+            if (!storage) return;
+            incoming = storage->incoming_dir();
+        }
+
+        const auto expires = steady_clock::now() + milliseconds(config.http_upload.request_ttl_ms);
+        std::unique_ptr<cJSON, decltype(&cJSON_Delete)> msg(cJSON_CreateObject(), cJSON_Delete);
+        cJSON_AddStringToObject(msg.get(), "type", "alarmUpload");
+        cJSON_AddStringToObject(msg.get(), "event_id", task.event_id.c_str());
+        cJSON_AddStringToObject(msg.get(), "event_type", task.event_type.c_str());
+        const std::string& mac_out = task.raw_mac.empty() ? task.device_mac : task.raw_mac;
+        cJSON_AddStringToObject(msg.get(), "mac_address", mac_out.c_str());
+        cJSON* snapshots = nullptr;
+        std::vector<std::pair<UploadKey, std::string>> reserved;
+
+        try {
+            for (const auto& item : needed) {
+                const auto token = random_hex_token(16) + sanitize_token_extension(item.source_name, item.kind);
+                const auto url = config.http_upload.advertise_scheme + "://" + host + ":" +
+                                 std::to_string(port) + "/sc411-put/" + token;
+                const UploadKey key{task.device_id, task.event_id, item.kind, item.index};
+                auto commit = [this, key, dev = task.device_id, kind = item.kind,
+                               ev = task.event_id, name = item.source_name](
+                                  const std::filesystem::path& part_path, std::size_t size_bytes,
+                                  const std::string& digest_hex) -> bool {
+                    try {
+                        std::optional<Media> saved;
+                        {
+                            std::lock_guard disk_lock(storage_mutex);
+                            if (!storage) return false;
+                            saved = storage->ingest_file(
+                                dev, kind, ev, name, part_path, size_bytes, now_ms(), digest_hex);
+                        }
+                        std::lock_guard lock(mutex);
+                        if (const auto it = upload_targets.find(key); it != upload_targets.end()) {
+                            it->second.committed = true;
+                        }
+                        if (saved) {
+                            emit({EventKind::media_ready, saved->device_id, saved->id,
+                                  saved->kind == MediaKind::snapshot ? "snapshot" : "record"});
+                        }
+                        return true;
+                    } catch (const std::exception& error) {
+                        std::lock_guard lock(mutex);
+                        emit({EventKind::error, dev, ev, error.what()});
+                        return false;
+                    }
+                };
+
+                if (!put_listener.reserve(token, incoming, config.storage.max_media_bytes, expires, std::move(commit))) {
+                    continue;
+                }
+                bool abort_all = false;
+                bool duplicate_key = false;
+                {
+                    std::lock_guard lock(mutex);
+                    if (upload_stopping || disconnect_requested) {
+                        abort_all = true;
+                    } else {
+                        const auto check_now = steady_clock::now();
+                        std::erase_if(upload_targets, [check_now](const auto& entry) {
+                            return entry.second.expires <= check_now;
+                        });
+                        if (upload_targets.size() >= kMaxUploadTargets) {
+                            abort_all = true;
+                            emit({EventKind::error, task.device_id, task.event_id,
+                                  "HTTP upload target limit reached; alarm upload skipped"});
+                        } else if (!upload_targets.emplace(key, UploadTarget{url, expires, token, false}).second) {
+                            duplicate_key = true;
+                        }
+                    }
+                }
+                if (abort_all) {
+                    put_listener.cancel(token);
+                    cancel_reserved_targets(reserved);
+                    return;
+                }
+                if (duplicate_key) {
+                    put_listener.cancel(token);
+                    continue;
+                }
+                reserved.emplace_back(key, token);
+                auto* file = cJSON_CreateObject();
+                cJSON_AddNumberToObject(file, "index", item.index);
+                cJSON_AddStringToObject(file, "method", "PUT");
+                cJSON_AddStringToObject(file, "filename", url.c_str());
+                if (item.kind == MediaKind::record) {
+                    cJSON_AddItemToObject(msg.get(), "video_clip", file);
+                } else {
+                    if (!snapshots) snapshots = cJSON_AddArrayToObject(msg.get(), "snapshot");
+                    cJSON_AddItemToArray(snapshots, file);
+                }
+            }
+            if (reserved.empty()) return;
+
+            std::unique_ptr<char, decltype(&cJSON_free)> payload(cJSON_PrintUnformatted(msg.get()), cJSON_free);
+            if (!payload) {
+                cancel_reserved_targets(reserved);
+                return;
+            }
+            auto cleanup = [this, reserved_copy = reserved]() { cancel_reserved_targets(reserved_copy); };
+            {
+                std::lock_guard lock(mutex);
+                if (!upload_stopping && !disconnect_requested && ready && mqtt) {
+                    outbound_publishes.push_back({task.event_id, task.device_id,
+                                                  task.alarm_prefix + "/message",
+                                                  payload.get(), 0, false, std::move(cleanup)});
+                    return;
+                }
+            }
+            cleanup();
+        } catch (...) {
+            cancel_reserved_targets(reserved);
+            throw;
+        }
+    }
+
+    void process_upload_task(const UploadTask& task) {
+        if (task.items.empty() || task.alarm_prefix.empty()) return;
+        if (filter_needed_media(task).empty()) return;
+        if (config.http_upload.mode == MediaPushMode::adaptive && !probe_adaptive_upload_enabled(task)) {
+            return;
+        }
+        const auto needed = filter_needed_media(task);
+        if (!needed.empty()) reserve_and_publish_upload(task, needed);
     }
 
     void on_message(const mosquitto_message& message) {
@@ -512,18 +1170,44 @@ public:
             }
             auto kind = Message::alarm;
             Device* selected = nullptr;
+            std::string alarm_prefix;
             if (route != routes.end()) {
                 kind = route->second.kind;
+                if (kind == Message::cgi_downlink) {
+                    if (http_upload_active() && config.http_upload.mode == MediaPushMode::adaptive) {
+                        on_cgi_downlink(topic, json.get());
+                    }
+                    return;
+                }
                 selected = &identify(route->second, json.get());
+                if (const auto pfx = device_alarm_prefixes.find(selected->id); pfx != device_alarm_prefixes.end()) {
+                    alarm_prefix = pfx->second;
+                }
             } else {
                 bool matches = false;
                 if (config.discovery_topic.empty() || topic == application_result ||
                     topic == "/api/v1/uplink" || topic == "/api/v1/downlink" ||
                     mosquitto_topic_matches_sub(config.discovery_topic.c_str(), message.topic, &matches)
                         != MOSQ_ERR_SUCCESS || !matches) return;
+                if (topic.ends_with("/api/v1/downlink")) {
+                    if (http_upload_active() && config.http_upload.mode == MediaPushMode::adaptive) {
+                        on_cgi_downlink(topic, json.get());
+                    }
+                    return;
+                }
+                if (topic.ends_with("/api/v1/uplink")) return;
                 const auto slash = topic.rfind('/');
                 const auto suffix = slash == topic.npos ? std::string_view{} : topic.substr(slash + 1);
-                if (suffix == "result" || suffix == "message") return;
+                if (suffix == "message") return;
+                if (suffix == "result") {
+                    if (slash == topic.npos || slash == 0 || !http_upload_active()) return;
+                    const auto root = topic.substr(0, slash);
+                    const auto mapped = discovered_routes.find(root);
+                    if (mapped == discovered_routes.end()) return;
+                    auto& dev = devices[mapped->second];
+                    on_upload_result(dev, json.get());
+                    return;
+                }
                 if (suffix == "status") kind = Message::status;
                 if (suffix == "snapshot") kind = Message::snapshot;
                 if (suffix == "record") kind = Message::record;
@@ -531,9 +1215,14 @@ public:
                 if (root.empty()) return;
                 selected = discovered_device(kind, root, json.get(), received_at);
                 if (!selected) return;
+                alarm_prefix = std::string(root);
             }
             auto& device = *selected;
             device_id = device.id;
+            if (kind == Message::upload_result) {
+                on_upload_result(device, json.get());
+                return;
+            }
             if (kind == Message::snapshot || kind == Message::record) {
                 if (media_queue.size() >= 4096 || payload.size() > (256u << 20) - media_bytes) {
                     if (++queue_stats.dropped == 1)
@@ -559,7 +1248,8 @@ public:
             const auto id = field(json.get(), "event_id");
             if (id.empty()) throw std::runtime_error("SC411 alarm has no event_id");
             device.last_seen_at_ms = received_at;
-            Alarm alarm{device.id, std::string(id), std::string(field(json.get(), "event_type")),
+            const auto event_type = field(json.get(), "event_type");
+            Alarm alarm{device.id, std::string(id), std::string(event_type),
                         received_at, std::string(payload)};
             if (alarms.try_emplace({device.id, alarm.event_id}, alarm).second) {
                 alarm_order.emplace_back(device.id, alarm.event_id);
@@ -573,6 +1263,24 @@ public:
                 alarm_feed.emplace_back(++alarm_sequence, alarm);
                 if (alarm_feed.size() > 1024) alarm_feed.pop_front();
                 emit({EventKind::alarm, device.id, alarm.event_id, {}});
+            }
+            if (http_upload_active() && !alarm_prefix.empty()) {
+                auto media_items = extract_alarm_media(json.get(), id);
+                if (!media_items.empty()) {
+                    if (upload_queue.size() >= kMaxUploadQueue) {
+                        if (++upload_queue_dropped == 1) {
+                            emit({EventKind::error, device.id, alarm.event_id,
+                                  "HTTP upload queue full; alarm upload dropped"});
+                        }
+                    } else {
+                        auto raw_mac = field(json.get(), "mac_address");
+                        if (raw_mac.empty()) raw_mac = field(json.get(), "mac");
+                        upload_queue.push_back({device.id, device.mac, std::string(raw_mac),
+                                                std::move(alarm_prefix), std::string(id),
+                                                std::string(event_type), std::move(media_items)});
+                        upload_cv.notify_one();
+                    }
+                }
             }
         } catch (const std::exception& error) {
             emit({EventKind::error, std::move(device_id), {}, error.what()});
@@ -770,26 +1478,13 @@ public:
         return *storage;
     }
 
-    struct PendingWake {
-        std::string id;
-        std::int64_t deadline;
-    };
-
-    struct OutboundPublish {
-        std::string request_id;
-        std::string device_id;
-        std::string topic;
-        std::string payload;
-        std::int64_t expires_at_ms = 0;
-        bool is_wake = false;
-    };
-
     Config config;
     const std::string alarm_epoch = alarm_feed_epoch();
     std::vector<Device> devices;
     std::map<std::string, Route, std::less<>> routes;
     std::map<std::string, std::size_t, std::less<>> discovered_routes;
     std::set<std::string, std::less<>> conflicting_routes;
+    std::map<std::string, std::string, std::less<>> device_alarm_prefixes;
     std::string application_request;
     std::string application_result;
     std::set<std::string> application_pending;
@@ -798,6 +1493,17 @@ public:
     std::deque<std::string> request_order;
     std::map<int, PendingWake> publishing;
     std::deque<OutboundPublish> outbound_publishes;
+    std::map<std::string, std::shared_ptr<PendingCgi>, std::less<>> pending_cgi;
+    std::map<std::pair<std::string, int>, std::shared_ptr<PendingCgi>> cgi_inflight;
+    std::map<std::string, steady_clock::time_point, std::less<>> cgi_timeout_until;
+    std::condition_variable cgi_cv;
+    std::map<UploadKey, UploadTarget> upload_targets;
+    std::deque<UploadTask> upload_queue;
+    std::uint64_t upload_queue_dropped = 0;
+    std::condition_variable upload_cv;
+    std::vector<std::thread> upload_workers;
+    bool upload_stopping = false;
+    detail::PutListener put_listener;
     std::map<std::string, DeviceStatus, std::less<>> statuses;
     std::map<std::pair<std::string, std::string>, Alarm> alarms;
     std::deque<std::pair<std::string, std::string>> alarm_order;
@@ -840,6 +1546,10 @@ void Client::stop() { impl_->stop(); }
 bool Client::connected() const {
     std::lock_guard lock(impl_->mutex);
     return impl_->ready;
+}
+
+std::uint16_t Client::http_upload_port() const {
+    return impl_->put_listener.port();
 }
 
 std::vector<Device> Client::list_devices() const {

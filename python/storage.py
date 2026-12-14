@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import hashlib
 import json
 import os
@@ -103,7 +104,7 @@ def _valid_digest(value: str) -> bool:
     return len(value) == 32 and all(character in "0123456789abcdefABCDEF" for character in value)
 
 
-def _add_range(value: str, start: int, end: int) -> str:
+def _parse_ranges(value: str) -> list[tuple[int, int]]:
     ranges = []
     if value:
         for item in value.split(","):
@@ -114,6 +115,11 @@ def _add_range(value: str, start: int, end: int) -> str:
             b = _read_uint(item[dash + 1:])
             if a is not None and b is not None and a <= b:
                 ranges.append((a, b))
+    return ranges
+
+
+def _add_range(value: str, start: int, end: int) -> str:
+    ranges = _parse_ranges(value)
     ranges.append((start, end))
     ranges.sort()
     merged: list[list[int]] = []
@@ -126,24 +132,28 @@ def _add_range(value: str, start: int, end: int) -> str:
 
 
 def _ranges_complete(value: str, total: int) -> bool:
-    ranges = []
-    if value:
-        for item in value.split(","):
-            dash = item.find("-")
-            if dash < 0:
-                return False
-            start = _read_uint(item[:dash])
-            end = _read_uint(item[dash + 1:])
-            if start is None or end is None:
-                return False
-            ranges.append((start, end))
-    ranges.sort()
+    ranges = sorted(_parse_ranges(value))
     cursor = 0
     for start, end in ranges:
         if start > cursor:
             return False
         cursor = max(cursor, end + 1)
     return cursor == total
+
+
+def _ranges_covers(value: str, start: int, end: int) -> bool:
+    if not value or start > end:
+        return False
+    cursor = start
+    for a, b in sorted(_parse_ranges(value)):
+        if b < cursor:
+            continue
+        if a > cursor:
+            return False
+        if b >= end:
+            return True
+        cursor = b + 1
+    return False
 
 
 def _ranges_conflict(value: str, start: int, end: int, path: Path, data: bytes) -> bool:
@@ -211,6 +221,13 @@ class Storage:
         if any(value <= 0 for value in limits):
             raise ValueError("Positive media limits are required")
         self.root.mkdir(parents=True, exist_ok=True)
+        self._canonical_root = self.root.resolve()
+        incoming = self.root / ".incoming"
+        incoming.mkdir(parents=True, exist_ok=True)
+        self._canonical_incoming = incoming.resolve()
+        self._created_dirs: set[str] = set()
+        self._used_bytes: dict[MediaKind, int] = {MediaKind.snapshot: 0, MediaKind.record: 0}
+        self._assembly_count = 0
         self._mutex = threading.RLock()
         self._lock_file: BinaryIO | None = None
         self._connection: sqlite3.Connection | None = None
@@ -221,6 +238,9 @@ class Storage:
             )
             self._connection.row_factory = sqlite3.Row
             self._connection.execute("PRAGMA journal_mode=WAL")
+            self._connection.execute("PRAGMA synchronous=NORMAL")
+            self._connection.execute("PRAGMA temp_store=MEMORY")
+            self._connection.execute("PRAGMA busy_timeout=5000")
             self._connection.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS media(
@@ -311,6 +331,41 @@ class Storage:
         for row in connection.execute("SELECT id,relative_path FROM media").fetchall():
             if not self._path(row["relative_path"]).exists():
                 connection.execute("DELETE FROM media WHERE id=?", (row["id"],))
+        incoming = self.root / ".incoming"
+        if incoming.exists():
+            for entry in incoming.iterdir():
+                if entry.name.startswith("put-") and entry.name.endswith(".part"):
+                    with contextlib.suppress(OSError):
+                        entry.unlink(missing_ok=True)
+        self._sync_counters()
+
+    def _sync_counters(self) -> None:
+        connection = self._db()
+        self._used_bytes = {MediaKind.snapshot: 0, MediaKind.record: 0}
+        for row in connection.execute(
+            "SELECT kind, COALESCE(SUM(size_bytes),0) FROM media GROUP BY kind"
+        ).fetchall():
+            self._used_bytes[MediaKind[row[0]]] = int(row[1])
+        self._assembly_count = int(
+            connection.execute("SELECT COUNT(*) FROM assemblies").fetchone()[0]
+        )
+
+    @staticmethod
+    def _unlink_pending(paths: list[Path]) -> None:
+        for old_path in paths:
+            with contextlib.suppress(OSError):
+                old_path.unlink(missing_ok=True)
+
+    def _ensure_safe_parent(self, rel_parent: Path) -> None:
+        current = self._canonical_root
+        for part in rel_parent.parts:
+            current = current / part
+            if current.is_symlink():
+                raise RuntimeError("storage index path escapes root")
+        target_parent = self._canonical_root / rel_parent
+        target_parent.mkdir(parents=True, exist_ok=True)
+        if not target_parent.resolve().is_relative_to(self._canonical_root):
+            raise RuntimeError("storage index path escapes root")
 
     @staticmethod
     def _digest(path: Path) -> str:
@@ -319,6 +374,154 @@ class Storage:
             for block in iter(lambda: file.read(64 * 1024), b""):
                 digest.update(block)
         return digest.hexdigest()
+
+    @staticmethod
+    def _digest_optional(path: Path) -> str:
+        try:
+            return Storage._digest(path)
+        except ValueError:
+            return ""
+
+    @property
+    def incoming_dir(self) -> Path:
+        return self.root / ".incoming"
+
+    def has_media(self, device_id: str, kind: MediaKind, event_id: str,
+                  source_name: str) -> bool:
+        key_hash = _fnv1a("\n".join((device_id, kind.name, event_id, source_name)))
+        return self.get(f"{kind.name}-{key_hash}") is not None
+
+    def _ensure_dir_cached(self, rel_parent: Path, parent_key: str) -> None:
+        if parent_key in self._created_dirs:
+            return
+        if len(self._created_dirs) >= 4096:
+            self._created_dirs.clear()
+        self._ensure_safe_parent(rel_parent)
+        self._created_dirs.add(parent_key)
+
+    def _evict_to_budget_locked(
+        self,
+        connection: sqlite3.Connection,
+        kind: MediaKind,
+        target_bytes: int,
+        pending_unlinks: list[Path],
+        strict: bool,
+    ) -> None:
+        while self._used_bytes[kind] > target_bytes:
+            oldest = connection.execute(
+                "SELECT id,relative_path,size_bytes FROM media WHERE kind=? "
+                "ORDER BY received_at_ms,id LIMIT 1", (kind.name,),
+            ).fetchone()
+            if oldest is None:
+                if strict:
+                    raise RuntimeError("media quota cannot be satisfied")
+                break
+            pending_unlinks.append(self._path(oldest["relative_path"]))
+            connection.execute("DELETE FROM media WHERE id=?", (oldest["id"],))
+            self._used_bytes[kind] = max(0, self._used_bytes[kind] - int(oldest["size_bytes"]))
+
+    def _publish_file(self, connection: sqlite3.Connection, device_id: str,
+                      kind: MediaKind, media_id: str, event_id: str,
+                      source_name: str, temp_path: Path, size_bytes: int,
+                      timestamp_ms: int, digest: str,
+                      pending_unlinks: list[Path], moved_out: list[Path]) -> Media:
+        quota = self.config.snapshot if kind is MediaKind.snapshot else self.config.record
+        if self._used_bytes[kind] + size_bytes > quota.max_bytes:
+            self._evict_to_budget_locked(
+                connection, kind, quota.max_bytes - size_bytes, pending_unlinks, strict=True,
+            )
+
+        relative = _relative_path(device_id, kind, media_id, source_name, timestamp_ms)
+        if relative.is_absolute() or ".." in relative.parts:
+            raise RuntimeError("storage index path escapes root")
+        final_path = Path(os.path.normpath(self._canonical_root / relative))
+        if (
+            not final_path.is_relative_to(self._canonical_root)
+            or final_path == self._canonical_root
+            or final_path.is_symlink()
+        ):
+            raise RuntimeError("storage index path escapes root")
+        parent_key = str(final_path.parent)
+        self._ensure_dir_cached(relative.parent, parent_key)
+        try:
+            os.replace(temp_path, final_path)
+        except FileNotFoundError:
+            self._created_dirs.discard(parent_key)
+            self._ensure_dir_cached(relative.parent, parent_key)
+            os.replace(temp_path, final_path)
+        moved_out.append(final_path)
+        connection.execute(
+            "INSERT INTO media VALUES(?,?,?,?,?,?,?,?,?)",
+            (media_id, device_id, event_id, kind.name, relative.as_posix(),
+             source_name, size_bytes, timestamp_ms, digest),
+        )
+        self._used_bytes[kind] += size_bytes
+        return Media(media_id, device_id, event_id, kind, relative,
+                     source_name, size_bytes, timestamp_ms)
+
+    def ingest_file(self, device_id: str, kind: MediaKind, event_id: str,
+                    source_name: str, temp_file: Path, size_bytes: int,
+                    received_at_ms: int, expected_md5: str = "") -> Media | None:
+        with self._mutex:
+            if not device_id or not event_id or not source_name or size_bytes <= 0:
+                raise RuntimeError("malformed media file")
+            if size_bytes > self.config.max_media_bytes:
+                raise RuntimeError("media exceeds file size limit")
+            quota = self.config.snapshot if kind is MediaKind.snapshot else self.config.record
+            if size_bytes > quota.max_bytes:
+                raise RuntimeError("media exceeds type capacity")
+
+            resolved_temp: Path | None = None
+            if (temp_file.parent == self._canonical_incoming
+                    and temp_file.name not in ("", ".", "..")
+                    and not temp_file.is_symlink()
+                    and temp_file.is_file()):
+                resolved_temp = temp_file
+            else:
+                candidate = temp_file.resolve()
+                if (candidate.is_relative_to(self._canonical_incoming)
+                        and candidate != self._canonical_incoming
+                        and candidate.is_file()):
+                    resolved_temp = candidate
+            if resolved_temp is None:
+                raise RuntimeError("invalid temporary media path")
+
+            key = "\n".join((device_id, kind.name, event_id, source_name))
+            media_id = f"{kind.name}-{_fnv1a(key)}"
+            if self.get(media_id) is not None:
+                resolved_temp.unlink(missing_ok=True)
+                return None
+
+            if self.config.min_free_bytes:
+                free = shutil.disk_usage(self.root).free
+                if free < self.config.min_free_bytes:
+                    raise RuntimeError("insufficient storage space")
+
+            digest = (expected_md5.lower()
+                      if expected_md5 and _valid_digest(expected_md5)
+                      else self._digest_optional(resolved_temp))
+            connection = self._db()
+            pending_unlinks: list[Path] = []
+            moved_out: list[Path] = []
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                result = self._publish_file(
+                    connection, device_id, kind, media_id, event_id, source_name,
+                    resolved_temp, size_bytes, received_at_ms, digest,
+                    pending_unlinks, moved_out,
+                )
+                self._maintain_locked(received_at_ms, pending_unlinks)
+                connection.execute("COMMIT")
+            except BaseException:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                if moved_out:
+                    with contextlib.suppress(OSError):
+                        os.replace(moved_out[0], resolved_temp)
+                self._sync_counters()
+                raise
+            self._unlink_pending(pending_unlinks)
+            return result
 
     def ingest(self, device_id: str, kind: MediaKind, payload: bytes,
                received_at_ms: int) -> Media | None:
@@ -375,12 +578,18 @@ class Storage:
                      chunk.content_type, expected_digest, chunk.total, first_time,
                      temp_relative, ""),
                 )
+                self._assembly_count += 1
 
             if chunk.end >= chunk.total or len(chunk.data) != chunk.end - chunk.start + 1:
                 return None
             temp_path = self._path(temp_relative)
             if _ranges_conflict(ranges, chunk.start, chunk.end, temp_path, chunk.data):
                 raise RuntimeError("conflicting media range")
+            if (not chunk.complete and
+                    _ranges_covers(ranges, chunk.start, chunk.end) and
+                    not _ranges_complete(ranges, chunk.total) and
+                    temp_path.exists()):
+                return None
             temp_path.parent.mkdir(parents=True, exist_ok=True)
             with temp_path.open("r+b" if temp_path.exists() else "w+b") as file:
                 if file.seek(0, os.SEEK_END) < chunk.total:
@@ -396,42 +605,31 @@ class Storage:
             if expected_digest and self._digest(temp_path) != expected_digest.lower():
                 temp_path.unlink(missing_ok=True)
                 connection.execute("DELETE FROM assemblies WHERE key=?", (key_hash,))
+                self._assembly_count = max(0, self._assembly_count - 1)
                 raise RuntimeError("media checksum mismatch")
 
-            used = connection.execute(
-                "SELECT COALESCE(SUM(size_bytes),0) FROM media WHERE kind=?", (kind.name,)
-            ).fetchone()[0]
-            if used + chunk.total > quota.max_bytes:
-                remaining = used
-                while remaining + chunk.total > quota.max_bytes:
-                    oldest = connection.execute(
-                        "SELECT id,relative_path,size_bytes FROM media WHERE kind=? "
-                        "ORDER BY received_at_ms,id LIMIT 1", (kind.name,),
-                    ).fetchone()
-                    if oldest is None:
-                        raise RuntimeError("media quota cannot be satisfied")
-                    try:
-                        self._path(oldest["relative_path"]).unlink()
-                    except FileNotFoundError:
-                        pass
-                    except OSError as error:
-                        raise RuntimeError("media quota eviction failed") from error
-                    connection.execute("DELETE FROM media WHERE id=?", (oldest["id"],))
-                    remaining = max(0, remaining - oldest["size_bytes"])
-
-            relative = _relative_path(device_id, kind, media_id, chunk.name, first_time)
-            final_path = self._path(relative)
-            final_path.parent.mkdir(parents=True, exist_ok=True)
-            os.replace(temp_path, final_path)
-            connection.execute(
-                "INSERT INTO media VALUES(?,?,?,?,?,?,?,?,?)",
-                (media_id, device_id, chunk.event_id, kind.name, relative.as_posix(),
-                 chunk.name, chunk.total, first_time, expected_digest),
-            )
-            connection.execute("DELETE FROM assemblies WHERE key=?", (key_hash,))
-            result = Media(media_id, device_id, chunk.event_id, kind, relative,
-                           chunk.name, chunk.total, first_time)
-            self.maintain(received_at_ms)
+            pending_unlinks: list[Path] = []
+            moved_out: list[Path] = []
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                result = self._publish_file(
+                    connection, device_id, kind, media_id, chunk.event_id,
+                    chunk.name, temp_path, chunk.total, first_time, expected_digest,
+                    pending_unlinks, moved_out,
+                )
+                connection.execute("DELETE FROM assemblies WHERE key=?", (key_hash,))
+                self._assembly_count = max(0, self._assembly_count - 1)
+                self._maintain_locked(received_at_ms, pending_unlinks)
+                connection.execute("COMMIT")
+            except BaseException:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                if moved_out:
+                    with contextlib.suppress(OSError):
+                        os.replace(moved_out[0], temp_path)
+                self._sync_counters()
+                raise
+            self._unlink_pending(pending_unlinks)
             return result
 
     def list(self, filter: MediaFilter) -> list[Media]:
@@ -469,48 +667,44 @@ class Storage:
     def maintain(self, now_ms: int) -> None:
         with self._mutex:
             connection = self._db()
+            pending_unlinks: list[Path] = []
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                self._maintain_locked(now_ms, pending_unlinks)
+                connection.execute("COMMIT")
+            except BaseException:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                self._sync_counters()
+                raise
+            self._unlink_pending(pending_unlinks)
+
+    def _maintain_locked(self, now_ms: int, pending_unlinks: list[Path]) -> None:
+        connection = self._db()
+        if self._assembly_count > 0:
             stale = connection.execute(
                 "SELECT key,temp_path FROM assemblies WHERE received_at_ms<?",
                 (now_ms - self.config.assembly_timeout_ms,),
             ).fetchall()
             for row in stale:
-                try:
-                    self._path(row["temp_path"]).unlink(missing_ok=True)
-                except OSError:
-                    continue
+                pending_unlinks.append(self._path(row["temp_path"]))
                 connection.execute("DELETE FROM assemblies WHERE key=?", (row["key"],))
+                self._assembly_count = max(0, self._assembly_count - 1)
 
-            for kind, quota in ((MediaKind.snapshot, self.config.snapshot),
-                                (MediaKind.record, self.config.record)):
-                threshold = now_ms - quota.retention_days * 86_400_000
-                old_rows = connection.execute(
-                    "SELECT id,relative_path FROM media WHERE kind=? AND received_at_ms<?",
-                    (kind.name, threshold),
-                ).fetchall()
-                for row in old_rows:
-                    try:
-                        self._path(row["relative_path"]).unlink(missing_ok=True)
-                    except OSError:
-                        continue
-                    connection.execute("DELETE FROM media WHERE id=?", (row["id"],))
-                while True:
-                    total = connection.execute(
-                        "SELECT COALESCE(SUM(size_bytes),0) FROM media WHERE kind=?",
-                        (kind.name,),
-                    ).fetchone()[0]
-                    if total <= quota.max_bytes:
-                        break
-                    oldest = connection.execute(
-                        "SELECT id,relative_path FROM media WHERE kind=? "
-                        "ORDER BY received_at_ms,id LIMIT 1", (kind.name,),
-                    ).fetchone()
-                    if oldest is None:
-                        break
-                    try:
-                        self._path(oldest["relative_path"]).unlink(missing_ok=True)
-                    except OSError:
-                        break
-                    connection.execute("DELETE FROM media WHERE id=?", (oldest["id"],))
+        for kind, quota in ((MediaKind.snapshot, self.config.snapshot),
+                            (MediaKind.record, self.config.record)):
+            threshold = now_ms - quota.retention_days * 86_400_000
+            old_rows = connection.execute(
+                "SELECT id,relative_path,size_bytes FROM media WHERE kind=? AND received_at_ms<?",
+                (kind.name, threshold),
+            ).fetchall()
+            for row in old_rows:
+                pending_unlinks.append(self._path(row["relative_path"]))
+                connection.execute("DELETE FROM media WHERE id=?", (row["id"],))
+                self._used_bytes[kind] = max(0, self._used_bytes[kind] - int(row["size_bytes"]))
+            self._evict_to_budget_locked(
+                connection, kind, quota.max_bytes, pending_unlinks, strict=False,
+            )
 
     def close(self) -> None:
         with self._mutex:

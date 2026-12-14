@@ -20,7 +20,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from run_native_smoke import Mqtt, alarm_message, binary_chunk, vlq, wait_for_broker
+from run_native_smoke import Mqtt, alarm_message, binary_chunk, put_file, vlq, wait_for_broker
 
 
 CAMERAS = (
@@ -714,6 +714,172 @@ def run_demo(name: str, command: list[str], temp: Path, broker_port: int,
                 child.wait()
 
 
+def run_demo_dual_push(name: str, command: list[str], temp: Path, broker_port: int,
+                       camera: Mqtt, env: dict[str, str]) -> None:
+    root = temp / (name + "-dual-media")
+    app_topic = "demo/" + name + "-dual"
+    config = {
+        "broker": {
+            "host": "127.0.0.1",
+            "port": broker_port,
+            "client_id": "sc411-" + name + "-dual",
+            "username": "",
+            "password": "",
+            "ca_file": "",
+        },
+        "discovery_topic": "cameras/#",
+        "wake_prefix": "SC411SensingCam",
+        "storage": {
+            "root_dir": str(root),
+            "snapshot": {"retention_days": 1, "max_bytes": 1024 * 1024},
+            "record": {"retention_days": 1, "max_bytes": 1024 * 1024},
+            "max_media_bytes": 2 * 1024 * 1024,
+            "assembly_timeout_ms": 3000,
+            "min_free_bytes": 0,
+        },
+        "http_upload": {
+            "enabled": True,
+            "mode": "adaptive",
+            "bind_host": "127.0.0.1",
+            "port": 0,
+            "advertise_host": "127.0.0.1",
+            "request_ttl_ms": 300000,
+            "cgi_timeout_ms": 2500,
+        },
+        "http": {"port": free_port(), "token": TOKEN},
+        "app_topic": app_topic,
+    }
+    config_path = temp / (name + "-dual-config.json")
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    log_path = temp / (name + "-dual.log")
+    base = f"http://127.0.0.1:{config['http']['port']}"
+    log_path.write_bytes(b"")
+    creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+    with log_path.open("ab") as output:
+        child = subprocess.Popen(
+            command + ["--config", str(config_path), "--headless"],
+            stdout=output, stderr=subprocess.STDOUT, env=env, creationflags=creationflags,
+        )
+        try:
+            wait_until(lambda: json_request(base, "/healthz", token=None)[1].get("connected"),
+                       f"{name} dual-push demo did not become ready", timeout=15)
+            _, mac, serial, prefix = CAMERAS[0]
+            camera.publish(prefix + "/status", json.dumps({
+                "mac": mac, "sn": serial, "wifiSta": {"connectItem": {"ipAddress": "127.0.0.1", "connected": 2}},
+            }).encode())
+            wait_until(lambda: len(json_request(base, "/v1/devices")[1]) == 1,
+                       f"{name} dual-push camera not discovered")
+
+            mode_by_event = {53: 1, 55: 0}
+
+            def pump_cgi_and_wait_upload(expected_event_id: str | None = None,
+                                         expect_upload: bool = True, timeout: float = 8.0) -> dict | None:
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline:
+                    msg = camera.receive(0.1)
+                    if msg and msg[0] & 0xF0 == 0x30:
+                        _, topic, payload = msg
+                        if topic == prefix + "/api/v1/uplink":
+                            req = json.loads(payload)
+                            ev_num = int(req["data"]["eventType"])
+                            camera.publish(prefix + "/api/v1/downlink", json.dumps({
+                                "msgId": req["msgId"],
+                                "mac": mac,
+                                "status": 200,
+                                "format": "json",
+                                "data": {
+                                    "eventType": ev_num,
+                                    "pushAction": {"enable": 1, "filePushMethod": mode_by_event.get(ev_num, 0)},
+                                },
+                            }).encode())
+                        elif topic == prefix + "/message":
+                            cmd = json.loads(payload)
+                            if not expect_upload:
+                                raise AssertionError(f"unexpected alarmUpload in General mode: {cmd}")
+                            if expected_event_id is None or cmd.get("event_id") == expected_event_id:
+                                return cmd
+                    if not expect_upload and time.monotonic() + 0.5 > deadline:
+                        return None
+                if expect_upload:
+                    raise TimeoutError(f"{name} did not emit alarmUpload for {expected_event_id}")
+                return None
+
+            # 1. Scheduled Task in General mode (filePushMethod=0)
+            camera.publish(prefix, json.dumps({
+                "event_id": "demo-dual-general",
+                "event_type": "Scheduled Task",
+                "mac_address": mac,
+                "video_clip": {"index": 0, "filename": "dual_general.mp4"},
+            }).encode())
+            pump_cgi_and_wait_upload(expect_upload=False, timeout=1.2)
+            camera.publish(prefix + "/record", binary_chunk(
+                "demo-dual-general", "dual_general.mp4", RECORD, 0, len(RECORD) - 1))
+            wait_until(lambda: len(json_request(base, "/v1/media")[1]) == 1,
+                       f"{name} dual-push General record was not stored")
+
+            # 2. Motion Detection in AWS S3 mode (filePushMethod=1)
+            camera.publish(prefix, json.dumps({
+                "event_id": "demo-dual-s3",
+                "event_type": "Motion Detection",
+                "mac_address": mac,
+                "snapshot": [{"index": 0, "filename": "dual_s3.jpg"}],
+                "video_clip": {"index": 0, "filename": "dual_s3.mp4"},
+            }).encode())
+            cmd = pump_cgi_and_wait_upload(expected_event_id="demo-dual-s3")
+            snap_url = cmd["snapshot"][0]["filename"]
+            vid_url = cmd["video_clip"]["filename"]
+            assert put_file(snap_url, SNAPSHOT, expect_continue=True) == 200
+            assert put_file(vid_url, RECORD, expect_continue=True) == 200
+            camera.publish(prefix + "/result", json.dumps({
+                "type": "alarmUploadResult",
+                "event_id": "demo-dual-s3",
+                "mac_address": mac,
+                "snapshot": [{"index": 0, "method": "PUT", "filename": snap_url, "result": "success"}],
+                "video_clip": {"index": 0, "method": "PUT", "filename": vid_url, "result": "success"},
+            }).encode())
+            wait_until(lambda: len(json_request(base, "/v1/media")[1]) == 3,
+                       f"{name} dual-push S3 media were not stored")
+
+            # 3. Online switch Scheduled Task (55) -> S3 (1)
+            mode_by_event[55] = 1
+            camera.publish(prefix, json.dumps({
+                "event_id": "demo-dual-switch",
+                "event_type": "Scheduled Task",
+                "mac_address": mac,
+                "snapshot": [{"index": 0, "filename": "dual_switch.jpg"}],
+            }).encode())
+            cmd2 = pump_cgi_and_wait_upload(expected_event_id="demo-dual-switch")
+            assert put_file(cmd2["snapshot"][0]["filename"], SNAPSHOT) == 200
+            wait_until(lambda: len(json_request(base, "/v1/media")[1]) == 4,
+                       f"{name} online S3 switch image was not stored")
+
+            _, media = json_request(base, "/v1/media")
+            for item in media:
+                path = urllib.parse.quote(item["id"], safe="")
+                status, body, _ = http_request(base, f"/v1/media/{path}/download")
+                expected = SNAPSHOT if item["kind"] == "snapshot" else RECORD
+                assert status == 200 and body == expected, (item, status, len(body))
+            print(f"{name} dual-push (General + AWS S3) smoke passed")
+        except Exception as error:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+            output.flush()
+            details = log_path.read_text(encoding="utf-8", errors="replace")
+            raise RuntimeError(f"{name} dual-push demo failed: {error}\n{details}") from error
+        finally:
+            if child.poll() is None:
+                if os.name == "nt":
+                    child.send_signal(signal.CTRL_BREAK_EVENT)
+                else:
+                    child.terminate()
+                try:
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--cpp-demo", type=Path)
@@ -769,6 +935,11 @@ def main() -> int:
                 run_demo(name, command, temp, port, camera, demo_env)
             traffic = broker_log.read_text(encoding="utf-8", errors="replace")
             assert "/api/v1/" not in traffic, "Demo subscribed or published CGI conversion topics"
+            camera.subscribe("cameras/+/api/v1/uplink")
+            camera.subscribe("cameras/+/message")
+            for name, command, demo_env in selected:
+                run_demo_dual_push(name, command, temp, port, camera, demo_env)
+            traffic = broker_log.read_text(encoding="utf-8", errors="replace")
             assert "denied" not in traffic.lower(), f"MQTT ACL denied a required topic: {traffic}"
             print("SC411 Demo smoke passed")
             return 0

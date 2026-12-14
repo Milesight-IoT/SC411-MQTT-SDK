@@ -70,6 +70,64 @@ def make_config(values):
     config.storage.max_media_bytes = storage["max_media_bytes"]
     config.storage.assembly_timeout_ms = storage["assembly_timeout_ms"]
     config.storage.min_free_bytes = storage.get("min_free_bytes", 0)
+
+    upload = values.get("http_upload")
+    if upload is not None:
+        if not isinstance(upload, dict):
+            raise ValueError("http_upload must be a JSON object")
+        if "enabled" in upload:
+            if not isinstance(upload["enabled"], bool):
+                raise ValueError("http_upload.enabled must be a boolean")
+            config.http_upload.enabled = upload["enabled"]
+        if "mode" in upload:
+            mode_map = {
+                "adaptive": sdk.MediaPushMode.adaptive,
+                "general": sdk.MediaPushMode.general,
+                "aws_s3": sdk.MediaPushMode.aws_s3,
+            }
+            if upload["mode"] not in mode_map:
+                raise ValueError("http_upload.mode must be adaptive, general, or aws_s3")
+            config.http_upload.mode = mode_map[upload["mode"]]
+        if "bind_host" in upload:
+            if not isinstance(upload["bind_host"], str):
+                raise ValueError("http_upload.bind_host must be a string")
+            config.http_upload.bind_host = upload["bind_host"]
+        if "port" in upload:
+            port_val = upload["port"]
+            if isinstance(port_val, bool) or not isinstance(port_val, int) or not 0 <= port_val <= 65535:
+                raise ValueError("http_upload.port must be an integer from 0 through 65535")
+            config.http_upload.port = port_val
+        if "advertise_host" in upload:
+            if not isinstance(upload["advertise_host"], str):
+                raise ValueError("http_upload.advertise_host must be a string")
+            config.http_upload.advertise_host = upload["advertise_host"]
+        if "advertise_port" in upload:
+            adv_port = upload["advertise_port"]
+            if isinstance(adv_port, bool) or not isinstance(adv_port, int) or not 0 <= adv_port <= 65535:
+                raise ValueError("http_upload.advertise_port must be an integer from 0 through 65535")
+            config.http_upload.advertise_port = adv_port
+        if "advertise_scheme" in upload:
+            if not isinstance(upload["advertise_scheme"], str):
+                raise ValueError("http_upload.advertise_scheme must be a string")
+            config.http_upload.advertise_scheme = upload["advertise_scheme"]
+        if "request_ttl_ms" in upload:
+            ttl = upload["request_ttl_ms"]
+            if isinstance(ttl, bool) or not isinstance(ttl, int) or not 1 <= ttl <= 86_400_000:
+                raise ValueError("http_upload.request_ttl_ms must be an integer from 1 through 86400000")
+            config.http_upload.request_ttl_ms = ttl
+        if "cgi_timeout_ms" in upload:
+            cgi_ms = upload["cgi_timeout_ms"]
+            if isinstance(cgi_ms, bool) or not isinstance(cgi_ms, int) or not 1 <= cgi_ms <= 60_000:
+                raise ValueError("http_upload.cgi_timeout_ms must be an integer from 1 through 60000")
+            config.http_upload.cgi_timeout_ms = cgi_ms
+        if "tls_cert_file" in upload:
+            if not isinstance(upload["tls_cert_file"], str):
+                raise ValueError("http_upload.tls_cert_file must be a string")
+            config.http_upload.tls_cert_file = upload["tls_cert_file"]
+        if "tls_key_file" in upload:
+            if not isinstance(upload["tls_key_file"], str):
+                raise ValueError("http_upload.tls_key_file must be a string")
+            config.http_upload.tls_key_file = upload["tls_key_file"]
     return config
 
 
